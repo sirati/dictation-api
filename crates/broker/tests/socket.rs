@@ -102,3 +102,158 @@ fn original_recipient_over_authenticated_socket() {
         Event::Finished { applied: true, .. }
     ));
 }
+
+#[test]
+fn offer_timeout_expires_without_polling() {
+    let home = tempfile::tempdir().unwrap();
+    let _broker = Broker(
+        Command::new(
+            std::env::var_os("DICTATION_BROKER_EXE")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
+        )
+        .arg("run")
+        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+        .env("DICTATION_API_NO_DBUS", "1")
+        .env("DICTATION_API_HOME", home.path())
+        .spawn()
+        .unwrap(),
+    );
+    let endpoint = home.path().join("endpoint.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !endpoint.exists() {
+        assert!(Instant::now() < deadline, "broker startup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let client = Client::connect(
+        Application {
+            id: "timeout-client".into(),
+            name: "Timeout Client".into(),
+            icon: None,
+            process_id: std::process::id(),
+        },
+        Some(&endpoint),
+    )
+    .unwrap();
+    let provider = Provider::connect("Speech engine", Some(&endpoint)).unwrap();
+    client.activate().unwrap();
+    let started = Instant::now();
+    let session = provider.begin(AudioFeatures::default()).unwrap();
+    assert!(matches!(event_client(&client), Event::Offer { session: s, .. } if s == session));
+    let cancelled = client
+        .next_event(Duration::from_secs(8))
+        .unwrap()
+        .expect("offer timeout cancellation");
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(cancelled, Event::Cancelled { session: s, reason } if s == session && reason == "offer timed out")
+    );
+    let ready = provider
+        .next_event(Duration::from_secs(3))
+        .unwrap()
+        .expect("provider fallback ready");
+    assert!(matches!(
+        ready,
+        Event::Ready {
+            session: s,
+            application: None,
+            ..
+        } if s == session
+    ));
+    assert!(
+        elapsed >= Duration::from_millis(4500) && elapsed <= Duration::from_secs(8),
+        "unexpected offer timeout duration: {elapsed:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn total_context_switches(pid: u32) -> u64 {
+    let mut total = 0;
+    for entry in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let status = std::fs::read_to_string(entry.unwrap().path().join("status")).unwrap();
+        for line in status.lines() {
+            if let Some(value) = line
+                .strip_prefix("voluntary_ctxt_switches:")
+                .or_else(|| line.strip_prefix("nonvoluntary_ctxt_switches:"))
+            {
+                total += value.trim().parse::<u64>().unwrap();
+            }
+        }
+    }
+    total
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn idle_broker_causes_zero_wakeups() {
+    let home = tempfile::tempdir().unwrap();
+    let broker = Broker(
+        Command::new(
+            std::env::var_os("DICTATION_BROKER_EXE")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
+        )
+        .arg("run")
+        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+        .env("DICTATION_API_NO_DBUS", "1")
+        .env("DICTATION_API_HOME", home.path())
+        .spawn()
+        .unwrap(),
+    );
+    let endpoint = home.path().join("endpoint.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !endpoint.exists() {
+        assert!(Instant::now() < deadline, "broker startup");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let pid = broker.0.id();
+
+    std::thread::sleep(Duration::from_millis(250));
+    let before = total_context_switches(pid);
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = total_context_switches(pid);
+    assert_eq!(after, before, "idle broker woke up without connected peers");
+
+    let client = Client::connect(
+        Application {
+            id: "idle-client".into(),
+            name: "Idle Client".into(),
+            icon: None,
+            process_id: std::process::id(),
+        },
+        Some(&endpoint),
+    )
+    .unwrap();
+    let provider = Provider::connect("Idle provider", Some(&endpoint)).unwrap();
+
+    std::thread::sleep(Duration::from_millis(250));
+    let before = total_context_switches(pid);
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = total_context_switches(pid);
+    assert_eq!(
+        after, before,
+        "idle broker woke up with connected peers and no active session"
+    );
+
+    client.activate().unwrap();
+    let session = provider.begin(AudioFeatures::default()).unwrap();
+    assert!(matches!(event_client(&client), Event::Offer { session: s, .. } if s == session));
+    client
+        .respond(&session, true, AudioFeatures::default())
+        .unwrap();
+    assert!(matches!(event_provider(&provider), Event::Ready { .. }));
+    provider.complete(&session, "done", false).unwrap();
+    assert!(matches!(event_client(&client), Event::Transcript { .. }));
+    client.acknowledge(&session, true, None).unwrap();
+    assert!(matches!(
+        event_provider(&provider),
+        Event::Finished { applied: true, .. }
+    ));
+
+    std::thread::sleep(Duration::from_millis(250));
+    let before = total_context_switches(pid);
+    std::thread::sleep(Duration::from_millis(1200));
+    let after = total_context_switches(pid);
+    assert_eq!(
+        after, before,
+        "idle broker woke up after active session completed"
+    );
+}

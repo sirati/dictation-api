@@ -1,10 +1,14 @@
 //! Native focus observers supplement cooperative application reports.
 use crate::server::State;
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_os = "macos"))]
 pub fn start(state: Arc<Mutex<State>>) {
     #[cfg(target_os = "linux")]
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("accessibility runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("accessibility runtime");
         if let Err(error) = runtime.block_on(linux(state)) {
             eprintln!(
                 "Accessibility focus unavailable: {error}. Explicit application reports remain available."
@@ -12,50 +16,233 @@ pub fn start(state: Arc<Mutex<State>>) {
         }
     });
     #[cfg(target_os = "windows")]
-    std::thread::spawn(move || {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, GetWindowThreadProcessId,
+    std::thread::spawn(move || windows(state));
+}
+
+#[cfg(target_os = "windows")]
+fn windows(state: Arc<Mutex<State>>) {
+    use std::cell::RefCell;
+    use windows_sys::Win32::{
+        Foundation::HWND,
+        UI::{
+            Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent},
+            WindowsAndMessaging::{
+                DispatchMessageW, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow, GetMessageW,
+                GetWindowThreadProcessId, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
+                WINEVENT_SKIPOWNPROCESS,
+            },
+        },
+    };
+
+    thread_local! {
+        static WINDOWS_STATE: RefCell<Option<Arc<Mutex<State>>>> = const { RefCell::new(None) };
+    }
+
+    unsafe extern "system" fn win_event_proc(
+        _hook: HWINEVENTHOOK,
+        _event: u32,
+        hwnd: HWND,
+        _id_object: i32,
+        _id_child: i32,
+        _id_event_thread: u32,
+        _time: u32,
+    ) {
+        let mut pid = 0u32;
+        if !hwnd.is_null() {
+            unsafe {
+                GetWindowThreadProcessId(hwnd, &mut pid);
+            }
+        }
+        WINDOWS_STATE.with(|slot| {
+            if let Some(state) = slot.borrow().as_ref() {
+                state
+                    .lock()
+                    .unwrap()
+                    .core
+                    .observe_activation(pid, format!("{}", hwnd as usize));
+            }
+        });
+    }
+
+    WINDOWS_STATE.with(|slot| *slot.borrow_mut() = Some(state.clone()));
+    let hook = unsafe {
+        SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            std::ptr::null_mut(),
+            Some(win_event_proc),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_null() {
+        eprintln!(
+            "Windows foreground focus hook unavailable. Explicit application reports remain available."
+        );
+        WINDOWS_STATE.with(|slot| *slot.borrow_mut() = None);
+        return;
+    }
+    let window = unsafe { GetForegroundWindow() };
+    if !window.is_null() {
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(window, &mut pid);
+        }
+        if pid != 0 {
+            state
+                .lock()
+                .unwrap()
+                .core
+                .initialize_focus(pid, format!("{}", window as usize));
+        }
+    }
+    let mut message: MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    unsafe {
+        UnhookWinEvent(hook);
+    }
+    WINDOWS_STATE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(target_os = "macos")]
+pub struct MacosFocus {
+    workspace: objc2::rc::Retained<objc2_app_kit::NSWorkspace>,
+    center: objc2::rc::Retained<objc2_foundation::NSNotificationCenter>,
+    activate_observer:
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    deactivate_observer:
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    keepalive_port: objc2::rc::Retained<objc2_foundation::NSPort>,
+}
+
+#[cfg(target_os = "macos")]
+impl MacosFocus {
+    pub fn setup(state: Arc<Mutex<State>>, _mtm: objc2::MainThreadMarker) -> Self {
+        use block2::RcBlock;
+        use objc2::runtime::AnyObject;
+        use objc2_app_kit::{
+            NSRunningApplication, NSWorkspace, NSWorkspaceApplicationKey,
+            NSWorkspaceDidActivateApplicationNotification,
+            NSWorkspaceDidDeactivateApplicationNotification,
         };
-        let mut previous = 0usize;
-        loop {
-            let window = unsafe { GetForegroundWindow() };
-            if window as usize != previous {
-                previous = window as usize;
-                let mut pid = 0;
-                unsafe {
-                    GetWindowThreadProcessId(window, &mut pid);
-                }
-                state
-                    .lock()
-                    .unwrap()
-                    .core
-                    .observe_activation(pid, format!("{previous}"));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+        use objc2_foundation::{NSDefaultRunLoopMode, NSNotification, NSPort, NSRunLoop};
+        use std::ptr::NonNull;
+
+        fn notification_pid(notification: &NSNotification) -> Option<u32> {
+            let user_info = notification.userInfo()?;
+            let key: &AnyObject = unsafe { NSWorkspaceApplicationKey }.as_ref();
+            let application = user_info
+                .objectForKey(key)?
+                .downcast::<NSRunningApplication>()
+                .ok()?;
+            u32::try_from(application.processIdentifier())
+                .ok()
+                .filter(|&pid| pid > 0)
         }
-    });
-    #[cfg(target_os = "macos")]
-    std::thread::spawn(move || {
-        let mut previous = 0;
-        loop {
-            let pid = objc2::rc::autoreleasepool(|_| {
-                let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace();
-                workspace
-                    .frontmostApplication()
-                    .map(|application| application.processIdentifier() as u32)
-                    .unwrap_or(0)
+
+        objc2::rc::autoreleasepool(|_| {
+            let workspace = NSWorkspace::sharedWorkspace();
+            let center = workspace.notificationCenter();
+
+            let activate_state = state.clone();
+            let activate_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+                objc2::rc::autoreleasepool(|_| {
+                    let notification = unsafe { notification.as_ref() };
+                    let pid = notification_pid(notification).unwrap_or(0);
+                    activate_state
+                        .lock()
+                        .unwrap()
+                        .core
+                        .observe_activation(pid, pid.to_string());
+                });
             });
-            if pid != previous {
-                previous = pid;
+            let activate_observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidActivateApplicationNotification),
+                    None,
+                    None,
+                    &activate_block,
+                )
+            };
+
+            let deactivate_state = state.clone();
+            let deactivate_block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+                objc2::rc::autoreleasepool(|_| {
+                    let notification = unsafe { notification.as_ref() };
+                    if let Some(pid) = notification_pid(notification) {
+                        deactivate_state
+                            .lock()
+                            .unwrap()
+                            .core
+                            .observe_deactivation(pid, &pid.to_string());
+                    }
+                });
+            });
+            let deactivate_observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(NSWorkspaceDidDeactivateApplicationNotification),
+                    None,
+                    None,
+                    &deactivate_block,
+                )
+            };
+
+            if let Some(pid) = workspace
+                .frontmostApplication()
+                .and_then(|application| u32::try_from(application.processIdentifier()).ok())
+                .filter(|&pid| pid > 0)
+            {
                 state
                     .lock()
                     .unwrap()
                     .core
-                    .observe_activation(pid, pid.to_string());
+                    .initialize_focus(pid, pid.to_string());
             }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+
+            // Attach an inert Mach port so CFRunLoop::run blocks indefinitely
+            // instead of returning immediately if no other run-loop sources are attached.
+            let keepalive_port = NSPort::port();
+            let run_loop = NSRunLoop::currentRunLoop();
+            unsafe {
+                run_loop.addPort_forMode(&keepalive_port, NSDefaultRunLoopMode);
+            }
+
+            Self {
+                workspace,
+                center,
+                activate_observer,
+                deactivate_observer,
+                keepalive_port,
+            }
+        })
+    }
+
+    pub fn run(self, stopped: &std::sync::atomic::AtomicBool) {
+        if !stopped.load(std::sync::atomic::Ordering::Acquire) {
+            objc2_core_foundation::CFRunLoop::run();
         }
-    });
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for MacosFocus {
+    fn drop(&mut self) {
+        use objc2_foundation::{NSDefaultRunLoopMode, NSRunLoop};
+        let _ = &self.workspace;
+        objc2::rc::autoreleasepool(|_| unsafe {
+            self.center.removeObserver(self.activate_observer.as_ref());
+            self.center
+                .removeObserver(self.deactivate_observer.as_ref());
+            NSRunLoop::currentRunLoop()
+                .removePort_forMode(&self.keepalive_port, NSDefaultRunLoopMode);
+        });
+    }
 }
 #[cfg(target_os = "linux")]
 async fn linux(state: Arc<Mutex<State>>) -> Result<(), Box<dyn std::error::Error>> {

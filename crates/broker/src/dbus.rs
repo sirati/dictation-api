@@ -63,7 +63,10 @@ impl BrokerBus {
 }
 pub fn start(endpoint: PathBuf) {
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("D-Bus runtime");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("D-Bus runtime");
         let result: Result<(), Box<dyn std::error::Error>> = runtime.block_on(async {
             use futures_util::StreamExt;
             let connections = Arc::new(Mutex::default());

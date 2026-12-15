@@ -6,9 +6,9 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, Condvar, Mutex, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 type Writers = HashMap<String, (mpsc::SyncSender<Message>, TcpStream)>;
 #[derive(Default)]
@@ -59,6 +59,7 @@ fn peer(
     mut stream: TcpStream,
     token: String,
     state: Arc<Mutex<State>>,
+    expiry_wake: Arc<Condvar>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
@@ -89,6 +90,7 @@ fn peer(
         loop {
             let command: Command = serde_json::from_str(&line(&mut reader)?)?;
             let mut s = state.lock().unwrap();
+            let before = s.core.next_deadline();
             let result = s.core.request(&id, command.request);
             let (reply, error) = match result {
                 Ok(reply) => (Some(reply), None),
@@ -103,13 +105,37 @@ fn peer(
                 },
             );
             s.flush();
+            if s.core.next_deadline() != before {
+                expiry_wake.notify_one();
+            }
         }
     })();
     let mut s = state.lock().unwrap();
+    let before = s.core.next_deadline();
     s.writers.remove(&id);
     s.core.disconnect(&id);
     s.flush();
+    if s.core.next_deadline() != before {
+        expiry_wake.notify_one();
+    }
     result
+}
+fn accept_loop(
+    listener: TcpListener,
+    token: String,
+    state: Arc<Mutex<State>>,
+    expiry_wake: Arc<Condvar>,
+) {
+    for stream in listener.incoming() {
+        let state = state.clone();
+        let token = token.clone();
+        let expiry_wake = expiry_wake.clone();
+        if let Ok(stream) = stream {
+            thread::spawn(move || {
+                let _ = peer(stream, token, state, expiry_wake);
+            });
+        }
+    }
 }
 pub fn run(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(home)?;
@@ -139,35 +165,78 @@ pub fn run(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
     }
+    let state = Arc::new(Mutex::new(State::default()));
+    let expiry_wake = Arc::new(Condvar::new());
+    #[cfg(target_os = "macos")]
+    let macos_focus = if std::env::var_os("DICTATION_API_NO_NATIVE_FOCUS").is_none() {
+        if let Some(mtm) = objc2::MainThreadMarker::new() {
+            Some(crate::focus::MacosFocus::setup(state.clone(), mtm))
+        } else {
+            eprintln!(
+                "Native macOS focus observer requires the main thread. Explicit application reports remain available."
+            );
+            None
+        }
+    } else {
+        None
+    };
     if path.exists() {
         fs::remove_file(&path)?;
     }
     fs::rename(temporary, &path)?;
-    let state = Arc::new(Mutex::new(State::default()));
     #[cfg(target_os = "linux")]
     if std::env::var_os("DICTATION_API_NO_DBUS").is_none() {
         crate::dbus::start(path);
     }
-    if std::env::var_os("DICTATION_API_NO_NATIVE_FOCUS").is_none() {
-        crate::focus::start(state.clone());
-    }
-    let expiry = state.clone();
+    let expiry_state = state.clone();
+    let expiry_condvar = expiry_wake.clone();
     thread::spawn(move || {
+        let mut s = expiry_state.lock().unwrap();
         loop {
-            thread::sleep(Duration::from_millis(200));
-            let mut s = expiry.lock().unwrap();
-            s.core.expire();
-            s.flush();
+            match s.core.next_deadline() {
+                None => {
+                    s = expiry_condvar.wait(s).unwrap();
+                }
+                Some(deadline) => {
+                    let now = Instant::now();
+                    if deadline <= now {
+                        s.core.expire_at(now);
+                        s.flush();
+                    } else {
+                        let (guard, _) = expiry_condvar
+                            .wait_timeout(s, deadline.saturating_duration_since(now))
+                            .unwrap();
+                        s = guard;
+                    }
+                }
+            }
         }
     });
-    for stream in listener.incoming() {
-        let state = state.clone();
-        let token = token.clone();
-        if let Ok(stream) = stream {
-            thread::spawn(move || {
-                let _ = peer(stream, token, state);
-            });
+    #[cfg(not(target_os = "macos"))]
+    {
+        if std::env::var_os("DICTATION_API_NO_NATIVE_FOCUS").is_none() {
+            crate::focus::start(state.clone());
         }
+        accept_loop(listener, token, state, expiry_wake);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(macos_focus) = macos_focus {
+            let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let accept_stopped = stopped.clone();
+            let accept_state = state.clone();
+            let accept_expiry = expiry_wake.clone();
+            thread::spawn(move || {
+                accept_loop(listener, token, accept_state, accept_expiry);
+                accept_stopped.store(true, std::sync::atomic::Ordering::Release);
+                if let Some(run_loop) = objc2_core_foundation::CFRunLoop::main() {
+                    run_loop.stop();
+                }
+            });
+            macos_focus.run(&stopped);
+            return Ok(());
+        }
+        accept_loop(listener, token, state, expiry_wake);
     }
     Ok(())
 }

@@ -112,11 +112,17 @@ impl Core {
             }
         }
     }
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.sessions.values().map(|s| s.deadline).min()
+    }
     pub fn expire(&mut self) {
+        self.expire_at(Instant::now());
+    }
+    pub fn expire_at(&mut self, now: Instant) {
         let expired: Vec<_> = self
             .sessions
             .iter()
-            .filter(|(_, s)| s.deadline <= Instant::now())
+            .filter(|(_, s)| s.deadline <= now)
             .map(|(id, _)| id.clone())
             .collect();
         for id in expired {
@@ -125,7 +131,7 @@ impl Core {
                 let target = s.target.take();
                 s.phase = Phase::Recording;
                 s.audio = AudioFeatures::default();
-                s.deadline = Instant::now() + Duration::from_secs(300);
+                s.deadline = now + Duration::from_secs(300);
                 let provider = s.provider.clone();
                 if let Some(target) = target {
                     self.emit(

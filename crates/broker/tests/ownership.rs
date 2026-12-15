@@ -293,3 +293,86 @@ fn legacy_consumers_receive_no_unknown_processing_event() {
     .unwrap();
     assert!(matches!(core.events.as_slice(), [(id, Event::Transcript { .. })] if id == "old"));
 }
+
+#[test]
+fn next_deadline_tracks_earliest_active_session() {
+    let mut core = Core::default();
+    assert!(core.next_deadline().is_none());
+    register(&mut core, "a");
+    register(&mut core, "b");
+    core.request(
+        "provider",
+        Request::RegisterProvider {
+            name: "test".into(),
+        },
+    )
+    .unwrap();
+    let Reply::Activated { activation } = core.request("a", Request::Activate).unwrap() else {
+        panic!()
+    };
+    core.request("provider", Request::Ping).unwrap();
+    core.request("a", Request::Deactivate { activation })
+        .unwrap();
+    assert!(core.next_deadline().is_none());
+
+    core.request("a", Request::Activate).unwrap();
+    let first = begin(&mut core);
+    let offer_deadline = core.next_deadline().expect("offer deadline");
+    core.events.clear();
+    core.expire_at(offer_deadline);
+    assert!(matches!(
+        core.events.as_slice(),
+        [
+            (target, Event::Cancelled { session: s1, reason }),
+            (provider, Event::Ready { session: s2, application: None, .. }),
+        ] if target == "a" && provider == "provider" && s1 == &first && s2 == &first && reason == "offer timed out"
+    ));
+    let recording_deadline = core.next_deadline().expect("recording deadline");
+    assert!(recording_deadline > offer_deadline);
+
+    core.request("b", Request::Activate).unwrap();
+    let second = begin(&mut core);
+    let second_offer_deadline = core.next_deadline().expect("earlier offer deadline");
+    assert!(second_offer_deadline < recording_deadline);
+
+    core.request(
+        "b",
+        Request::Respond {
+            session: second.clone(),
+            accept: true,
+            audio: AudioFeatures::default(),
+        },
+    )
+    .unwrap();
+    let second_recording_deadline = core.next_deadline().expect("second recording deadline");
+    assert!(second_recording_deadline > second_offer_deadline);
+    assert!(second_recording_deadline < recording_deadline);
+
+    core.request(
+        "provider",
+        Request::Complete {
+            session: second.clone(),
+            transcript: Transcript {
+                text: "delivered".into(),
+                submit: false,
+            },
+        },
+    )
+    .unwrap();
+    assert!(core.next_deadline().unwrap() < second_recording_deadline);
+
+    core.request(
+        "b",
+        Request::Acknowledge {
+            session: second,
+            applied: true,
+            error: None,
+        },
+    )
+    .unwrap();
+    assert_eq!(core.next_deadline(), Some(recording_deadline));
+
+    core.request("provider", Request::Cancel { session: first })
+        .unwrap();
+    assert!(core.next_deadline().is_none());
+}
