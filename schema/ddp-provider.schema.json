@@ -1,0 +1,229 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dictationapi.org/schemas/ddp-provider.schema.json",
+  "title": "Desktop Dictation Protocol 1.0 Provider Protocol Schema",
+  "description": "Machine-readable specification of every allowed wire frame exchanged between a speech Provider and the Broker.",
+  "oneOf": [
+    { "$ref": "#/$defs/ProviderCommand" },
+    { "$ref": "#/$defs/ProviderMessage" }
+  ],
+  "$defs": {
+    "ProviderCommand": {
+      "allOf": [
+        {
+          "type": "object",
+          "required": ["id", "op"],
+          "not": { "anyOf": [{ "required": ["ok"] }, { "required": ["error"] }, { "required": ["event"] }] },
+          "properties": {
+            "id": { "$ref": "ddp-common.schema.json#/$defs/UInt32" }
+          }
+        },
+        { "$ref": "#/$defs/ProviderRequest" }
+      ]
+    },
+    "ProviderMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["id", "ok"],
+          "not": { "anyOf": [{ "required": ["op"] }, { "required": ["error"] }, { "required": ["event"] }] },
+          "properties": {
+            "id": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
+            "ok": { "$ref": "#/$defs/ProviderReply" }
+          }
+        },
+        { "$ref": "ddp-common.schema.json#/$defs/ErrorResponse" },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "required": ["event"],
+              "not": { "anyOf": [{ "required": ["id"] }, { "required": ["op"] }, { "required": ["ok"] }, { "required": ["error"] }] }
+            },
+            { "$ref": "#/$defs/ProviderEvent" }
+          ]
+        }
+      ]
+    },
+    "ProviderRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Mandatory first command on a Provider connection.",
+          "required": ["op", "major", "minor", "name"],
+          "properties": {
+            "op": { "const": "hello" },
+            "major": { "const": 1 },
+            "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
+            "name": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+            "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Initiate a new capturing session from the Provider side. Subject to Broker policy (not_authorized when disallowed).",
+          "required": ["op"],
+          "properties": {
+            "op": { "const": "begin" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Accept or reject a Broker-dispatched start_session event.",
+          "required": ["op", "session", "accepted"],
+          "properties": {
+            "op": { "const": "start_result" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "accepted": { "type": "boolean" },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Emit coarse display-only visualization telemetry during capturing.",
+          "required": ["op", "session", "frame"],
+          "properties": {
+            "op": { "const": "visualization" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "frame": { "$ref": "ddp-common.schema.json#/$defs/VisualizationFrame" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Emit a non-authoritative partial transcript snapshot.",
+          "required": ["op", "session", "transcript"],
+          "properties": {
+            "op": { "const": "live_transcript" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "transcript": { "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Atomically replace a session's operational status.",
+          "required": ["op", "session", "status"],
+          "properties": {
+            "op": { "const": "status" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "status": { "$ref": "ddp-common.schema.json#/$defs/ProviderStatus" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Connection-level liveness heartbeat resetting the Provider connection's STALL_TIMEOUT without modifying session status.",
+          "required": ["op"],
+          "properties": {
+            "op": { "const": "heartbeat" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Accept or reject an end_requested event. accepted=true stops capture and moves the session to processing.",
+          "required": ["op", "session", "request_id", "accepted"],
+          "properties": {
+            "op": { "const": "resolve_end" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "request_id": { "$ref": "ddp-common.schema.json#/$defs/PositiveSafeInt" },
+            "accepted": { "type": "boolean" },
+            "code": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Deliver the final authoritative transcript.",
+          "required": ["op", "session", "transcript"],
+          "properties": {
+            "op": { "const": "complete" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "transcript": { "$ref": "ddp-common.schema.json#/$defs/Transcript" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Abort and discard an active session.",
+          "required": ["op", "session"],
+          "properties": {
+            "op": { "const": "cancel" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "code": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        }
+      ]
+    },
+    "BeginReply": {
+      "type": "object",
+      "required": ["session"],
+      "properties": {
+        "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+      }
+    },
+    "ProviderReply": {
+      "description": "Reply payload for a Provider command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; begin -> BeginReply; all others -> EmptyOk.",
+      "anyOf": [
+        { "$ref": "ddp-common.schema.json#/$defs/HelloReply" },
+        { "$ref": "#/$defs/BeginReply" },
+        { "$ref": "ddp-common.schema.json#/$defs/EmptyOk" }
+      ]
+    },
+    "TargetBinding": {
+      "type": "object",
+      "required": ["session", "captured", "features"],
+      "properties": {
+        "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+        "captured": { "type": "boolean" },
+        "target": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/ApplicationInfo" }, { "type": "null" }] },
+        "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
+      },
+      "if": { "required": ["captured"], "properties": { "captured": { "const": false } } },
+      "then": {
+        "properties": {
+          "target": { "type": "null" },
+          "features": { "maxItems": 0 }
+        }
+      }
+    },
+    "ProviderEvent": {
+      "oneOf": [
+        {
+          "description": "Broker instruction to start capturing a session. Provider MUST answer with start_result.",
+          "allOf": [
+            { "$ref": "#/$defs/TargetBinding" },
+            { "required": ["event"], "properties": { "event": { "const": "start_session" } } }
+          ]
+        },
+        {
+          "description": "Notifies the Provider when a session's target changes (offer resolution or claim). Implicitly supersedes any pending end_requested.",
+          "allOf": [
+            { "$ref": "#/$defs/TargetBinding" },
+            { "required": ["event"], "properties": { "event": { "const": "target_updated" } } }
+          ]
+        },
+        {
+          "type": "object",
+          "description": "Requests that the Provider stop capturing and begin transcribing.",
+          "required": ["event", "session", "request_id"],
+          "properties": {
+            "event": { "const": "end_requested" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "request_id": { "$ref": "ddp-common.schema.json#/$defs/PositiveSafeInt" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Final delivery outcome after Consumer ack, Consumer disconnect during delivering, delivery timeout, or uncaptured completion.",
+          "required": ["event", "session", "applied"],
+          "properties": {
+            "event": { "const": "finished" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "applied": { "type": "boolean" },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        },
+        { "$ref": "ddp-common.schema.json#/$defs/EndedEvent" },
+        { "$ref": "ddp-common.schema.json#/$defs/DisconnectedEvent" }
+      ]
+    }
+  }
+}

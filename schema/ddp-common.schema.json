@@ -1,0 +1,246 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dictationapi.org/schemas/ddp-common.schema.json",
+  "title": "Desktop Dictation Protocol 1.0 Common and Relay Schema",
+  "description": "Shared primitive types, discovery file, feature identifiers, errors, and broker-relayed payloads. Decoders MUST ignore unrecognized object properties for minor-version forward compatibility.",
+  "$defs": {
+    "UInt32": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4294967295
+    },
+    "PositiveSafeInt": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "NonEmptyIdentifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\u0000-\u001f\u007f]+$"
+    },
+    "SessionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[^\u0000-\u001f\u007f]+$"
+    },
+    "OpenCode": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[a-z][a-z0-9_]*$"
+    },
+    "DiagnosticMessage": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\u0000-\u001f\u007f]+$"
+    },
+    "ExtensionId": {
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z][A-Za-z0-9_-]*)+@[1-9][0-9]{0,8}$"
+    },
+    "FeatureId": {
+      "description": "Core optional feature (visualization, live_transcript, end_intent) or versioned reverse-DNS extension (<reverse-dns>.<name>@<major>).",
+      "oneOf": [
+        { "$ref": "#/$defs/OpenCode" },
+        { "$ref": "#/$defs/ExtensionId" }
+      ]
+    },
+    "FeatureList": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/FeatureId" },
+      "uniqueItems": true,
+      "maxItems": 64
+    },
+    "Endpoint": {
+      "type": "object",
+      "description": "Per-user broker discovery file ($DICTATION_API_HOME/endpoint.json).",
+      "required": ["major", "minor", "transport"],
+      "anyOf": [
+        { "required": ["consumer"], "properties": { "consumer": { "type": "string" } } },
+        { "required": ["provider"], "properties": { "provider": { "type": "string" } } }
+      ],
+      "properties": {
+        "major": { "const": 1 },
+        "minor": { "$ref": "#/$defs/UInt32" },
+        "transport": { "enum": ["unix", "named_pipe"] },
+        "consumer": { "type": ["string", "null"], "minLength": 1, "maxLength": 4096 },
+        "provider": { "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }
+      },
+      "allOf": [
+        {
+          "if": { "required": ["transport"], "properties": { "transport": { "const": "unix" } } },
+          "then": {
+            "properties": {
+              "consumer": { "type": ["string", "null"], "pattern": "^/[^\u0000-\u001f\u007f]+$" },
+              "provider": { "type": ["string", "null"], "pattern": "^/[^\u0000-\u001f\u007f]+$" }
+            }
+          }
+        },
+        {
+          "if": { "required": ["transport"], "properties": { "transport": { "const": "named_pipe" } } },
+          "then": {
+            "properties": {
+              "consumer": { "type": ["string", "null"], "pattern": "^\\\\\\\\\\.\\\\pipe\\\\[^\u0000-\u001f\u007f]+$" },
+              "provider": { "type": ["string", "null"], "pattern": "^\\\\\\\\\\.\\\\pipe\\\\[^\u0000-\u001f\u007f]+$" }
+            }
+          }
+        }
+      ]
+    },
+    "PngBase64": {
+      "type": "string",
+      "description": "Standard Base64 encoding of a PNG image (decoded <= 65536 octets, IHDR width and height in 1..=256 pixels). Paths, URLs, and SVG are forbidden.",
+      "minLength": 4,
+      "maxLength": 87384,
+      "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+    },
+    "ApplicationInfo": {
+      "type": "object",
+      "description": "Consumer metadata supplied on hello and optionally forwarded to a Provider. OS process IDs MUST NOT be included.",
+      "required": ["id", "name"],
+      "properties": {
+        "id": { "$ref": "#/$defs/NonEmptyIdentifier" },
+        "name": { "$ref": "#/$defs/NonEmptyIdentifier" },
+        "icon_png": { "oneOf": [{ "$ref": "#/$defs/PngBase64" }, { "type": "null" }] }
+      }
+    },
+    "NormalizedUnit": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "VisualizationFrame": {
+      "type": "object",
+      "description": "Coarse display-only animation telemetry (at most 16 bands, forwarded at most 30 Hz).",
+      "required": ["level"],
+      "properties": {
+        "level": { "$ref": "#/$defs/NormalizedUnit" },
+        "bands": {
+          "oneOf": [
+            {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 16,
+              "items": { "$ref": "#/$defs/NormalizedUnit" }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "LiveTranscript": {
+      "type": "object",
+      "description": "Non-authoritative partial preview. Full preview is committed + tentative, bounded by MAX_FRAME_BYTES.",
+      "required": ["revision", "committed", "tentative"],
+      "properties": {
+        "revision": { "$ref": "#/$defs/PositiveSafeInt" },
+        "committed": { "type": "string" },
+        "tentative": { "type": "string" }
+      }
+    },
+    "SessionPhase": {
+      "enum": ["capturing", "processing"]
+    },
+    "StatusState": {
+      "description": "Open enumeration. Standard values: ok, retrying, degraded, error.",
+      "$ref": "#/$defs/OpenCode"
+    },
+    "StatusBase": {
+      "type": "object",
+      "required": ["phase", "state"],
+      "properties": {
+        "phase": { "$ref": "#/$defs/SessionPhase" },
+        "state": { "$ref": "#/$defs/StatusState" },
+        "code": { "oneOf": [{ "$ref": "#/$defs/OpenCode" }, { "type": "null" }] },
+        "retry_after_ms": { "oneOf": [{ "$ref": "#/$defs/UInt32" }, { "type": "null" }] },
+        "message": { "oneOf": [{ "$ref": "#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+      }
+    },
+    "ProviderStatus": {
+      "description": "Operational status reported atomically by a Provider. Providers MUST NOT send stalled.",
+      "allOf": [
+        { "$ref": "#/$defs/StatusBase" },
+        { "not": { "required": ["stalled"] } }
+      ]
+    },
+    "SessionStatus": {
+      "description": "Operational status delivered to Consumers. The Broker stamps stalled orthogonally to Provider phase, state, and code.",
+      "allOf": [
+        { "$ref": "#/$defs/StatusBase" },
+        {
+          "required": ["stalled"],
+          "properties": {
+            "stalled": { "type": "boolean" }
+          }
+        }
+      ]
+    },
+    "Transcript": {
+      "type": "object",
+      "description": "Final authoritative transcript delivered to the owning Consumer, bounded by MAX_FRAME_BYTES. Empty text is valid only with submit=true (spoken submit command); silent dictation MUST use cancel(no_speech).",
+      "required": ["text"],
+      "properties": {
+        "text": { "type": "string" },
+        "submit": { "type": "boolean" }
+      },
+      "if": { "required": ["text"], "properties": { "text": { "const": "" } } },
+      "then": { "required": ["submit"], "properties": { "submit": { "const": true } } }
+    },
+    "HelloReply": {
+      "type": "object",
+      "required": ["major", "minor", "features"],
+      "properties": {
+        "major": { "const": 1 },
+        "minor": { "$ref": "#/$defs/UInt32" },
+        "features": { "$ref": "#/$defs/FeatureList" }
+      }
+    },
+    "ApiError": {
+      "type": "object",
+      "required": ["code", "message"],
+      "properties": {
+        "code": { "$ref": "#/$defs/OpenCode" },
+        "message": { "$ref": "#/$defs/DiagnosticMessage" }
+      }
+    },
+    "EmptyOk": {
+      "type": "object",
+      "description": "Success payload for commands that define no reply fields."
+    },
+    "ErrorResponse": {
+      "type": "object",
+      "required": ["id", "error"],
+      "not": { "anyOf": [{ "required": ["op"] }, { "required": ["ok"] }, { "required": ["event"] }] },
+      "properties": {
+        "id": { "$ref": "#/$defs/UInt32" },
+        "error": { "$ref": "#/$defs/ApiError" }
+      }
+    },
+    "EndedEvent": {
+      "type": "object",
+      "description": "Terminal session event covering cancellation, disconnects, timeouts, offer expiration, no_speech, and cross-application transfer (code: transferred).",
+      "required": ["event", "session", "code"],
+      "properties": {
+        "event": { "const": "ended" },
+        "session": { "$ref": "#/$defs/SessionId" },
+        "code": { "$ref": "#/$defs/OpenCode" },
+        "message": { "oneOf": [{ "$ref": "#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+      }
+    },
+    "DisconnectedEvent": {
+      "type": "object",
+      "description": "Connection-level notice emitted by the Broker before closing the stream (standard codes: broker_shutdown, protocol_error, slow_consumer).",
+      "required": ["event", "code"],
+      "properties": {
+        "event": { "const": "disconnected" },
+        "code": { "$ref": "#/$defs/OpenCode" },
+        "message": { "oneOf": [{ "$ref": "#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+      }
+    }
+  }
+}

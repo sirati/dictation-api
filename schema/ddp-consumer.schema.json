@@ -1,0 +1,238 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dictationapi.org/schemas/ddp-consumer.schema.json",
+  "title": "Desktop Dictation Protocol 1.0 Consumer Protocol Schema",
+  "description": "Machine-readable specification of every allowed wire frame exchanged between a Consumer application and the Broker.",
+  "oneOf": [
+    { "$ref": "#/$defs/ConsumerCommand" },
+    { "$ref": "#/$defs/ConsumerMessage" }
+  ],
+  "$defs": {
+    "ConsumerCommand": {
+      "allOf": [
+        {
+          "type": "object",
+          "required": ["id", "op"],
+          "not": { "anyOf": [{ "required": ["ok"] }, { "required": ["error"] }, { "required": ["event"] }] },
+          "properties": {
+            "id": { "$ref": "ddp-common.schema.json#/$defs/UInt32" }
+          }
+        },
+        { "$ref": "#/$defs/ConsumerRequest" }
+      ]
+    },
+    "ConsumerMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["id", "ok"],
+          "not": { "anyOf": [{ "required": ["op"] }, { "required": ["error"] }, { "required": ["event"] }] },
+          "properties": {
+            "id": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
+            "ok": { "$ref": "#/$defs/ConsumerReply" }
+          }
+        },
+        { "$ref": "ddp-common.schema.json#/$defs/ErrorResponse" },
+        {
+          "allOf": [
+            {
+              "type": "object",
+              "required": ["event"],
+              "not": { "anyOf": [{ "required": ["id"] }, { "required": ["op"] }, { "required": ["ok"] }, { "required": ["error"] }] }
+            },
+            { "$ref": "#/$defs/ConsumerEvent" }
+          ]
+        }
+      ]
+    },
+    "ConsumerRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Mandatory first command on a Consumer connection.",
+          "required": ["op", "major", "minor", "application"],
+          "properties": {
+            "op": { "const": "hello" },
+            "major": { "const": 1 },
+            "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
+            "application": { "$ref": "ddp-common.schema.json#/$defs/ApplicationInfo" },
+            "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Explicit user intent to start a new dictation targeting this focused Consumer. Rejected with other_dictation_active when another dictation is capturing; never transfers a session.",
+          "required": ["op"],
+          "properties": {
+            "op": { "const": "start" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Accept a Broker-issued offer. Replies with SessionSnapshot.",
+          "required": ["op", "session"],
+          "properties": {
+            "op": { "const": "accept" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Decline a Broker-issued offer. Replies with EmptyOk.",
+          "required": ["op", "session"],
+          "properties": {
+            "op": { "const": "decline" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Focus-gated one-shot discovery asking whether another Application Instance is currently capturing a dictation.",
+          "required": ["op"],
+          "properties": {
+            "op": { "const": "query_active" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Explicit user intent to move another Application Instance's capturing dictation into this focused Consumer. Replies with SessionSnapshot.",
+          "required": ["op"],
+          "properties": {
+            "op": { "const": "claim" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Non-optimistic user intent to stop capturing and transcribe. Replies with EndReply once the Provider confirms, rejects, or times out.",
+          "required": ["op", "session"],
+          "properties": {
+            "op": { "const": "end" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Acknowledge delivery of the final transcript.",
+          "required": ["op", "session", "applied"],
+          "properties": {
+            "op": { "const": "ack" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "applied": { "type": "boolean" },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Abort and discard an active dictation.",
+          "required": ["op", "session"],
+          "properties": {
+            "op": { "const": "cancel" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "code": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] },
+            "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+          }
+        }
+      ]
+    },
+    "SessionSnapshot": {
+      "type": "object",
+      "description": "Session descriptor returned by start, accept, and claim.",
+      "required": ["session", "provider", "features", "status"],
+      "properties": {
+        "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+        "provider": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+        "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" },
+        "status": { "$ref": "ddp-common.schema.json#/$defs/SessionStatus" },
+        "latest_transcript": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }, { "type": "null" }] }
+      }
+    },
+    "ActiveStatusReply": {
+      "type": "object",
+      "description": "Strict yes/no response to query_active.",
+      "required": ["active"],
+      "properties": {
+        "active": { "type": "boolean" }
+      }
+    },
+    "EndReply": {
+      "type": "object",
+      "description": "Direct confirmation or rejection of an end request.",
+      "required": ["accepted"],
+      "properties": {
+        "accepted": { "type": "boolean" },
+        "code": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] },
+        "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
+      }
+    },
+    "ConsumerReply": {
+      "description": "Reply payload for a Consumer command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; start/accept/claim -> SessionSnapshot; query_active -> ActiveStatusReply; end -> EndReply; decline/ack/cancel -> EmptyOk.",
+      "anyOf": [
+        { "$ref": "ddp-common.schema.json#/$defs/HelloReply" },
+        { "$ref": "#/$defs/SessionSnapshot" },
+        { "$ref": "#/$defs/ActiveStatusReply" },
+        { "$ref": "#/$defs/EndReply" },
+        { "$ref": "ddp-common.schema.json#/$defs/EmptyOk" }
+      ]
+    },
+    "ConsumerEvent": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": ["event", "session", "provider", "features"],
+          "properties": {
+            "event": { "const": "offer" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "provider": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+            "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["event", "session", "frame"],
+          "properties": {
+            "event": { "const": "visualization" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "frame": { "$ref": "ddp-common.schema.json#/$defs/VisualizationFrame" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["event", "session", "transcript"],
+          "properties": {
+            "event": { "const": "live_transcript" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "transcript": { "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["event", "session", "status"],
+          "properties": {
+            "event": { "const": "status" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "status": { "$ref": "ddp-common.schema.json#/$defs/SessionStatus" }
+          }
+        },
+        {
+          "type": "object",
+          "required": ["event", "session", "transcript"],
+          "properties": {
+            "event": { "const": "transcript" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "transcript": { "$ref": "ddp-common.schema.json#/$defs/Transcript" }
+          }
+        },
+        { "$ref": "ddp-common.schema.json#/$defs/EndedEvent" },
+        {
+          "type": "object",
+          "description": "One-shot notice that the external capturing dictation previously disclosed by query_active is no longer claimable.",
+          "required": ["event"],
+          "properties": {
+            "event": { "const": "active_cleared" }
+          }
+        },
+        { "$ref": "ddp-common.schema.json#/$defs/DisconnectedEvent" }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://dictationapi.org/schemas/ddp.schema.json",
+  "title": "Desktop Dictation Protocol 1.0 Index Schema",
+  "description": "Umbrella schema referencing the Desktop Dictation Protocol 1.0 discovery file, Consumer protocol, Provider protocol, and shared relay definitions.",
+  "anyOf": [
+    { "$ref": "ddp-common.schema.json#/$defs/Endpoint" },
+    { "$ref": "ddp-consumer.schema.json" },
+    { "$ref": "ddp-provider.schema.json" }
+  ]
+}
