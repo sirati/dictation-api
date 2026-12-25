@@ -1,0 +1,10 @@
+[package]
+name = "ddp-conformance"
+version = "0.1.0"
+edition = "2021"
+description = "Independent black-box Rust conformance suite for the Desktop Dictation Protocol (DDP) 1.0 RFC-Draft"
+
+[workspace]
+
+[dependencies]
+serde_json = "1"

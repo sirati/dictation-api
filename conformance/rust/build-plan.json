@@ -1,0 +1,223 @@
+{
+  "version": 2,
+  "roots": [
+    "path+file:///home/sirati/devel/rust/dictation-api/conformance/rust#ddp-conformance@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/conformance/rust#ddp-conformance@0.1.0"
+  ],
+  "workspaceMembers": {
+    "ddp-conformance": "path+file:///home/sirati/devel/rust/dictation-api/conformance/rust#ddp-conformance@0.1.0"
+  },
+  "cargoLockHash": "5273b6da4b5a1d17c60ea3f9be58c6d45b3097e564ca3199fed39d9b23f469e1",
+  "inputsHash": "9f6cd3e9d3599e17523e739fccd9fb5b83afb90205d12c40f1813d1f6ef95832",
+  "manifestHashes": {
+    "Cargo.toml": "350ca880fdfd143b397e1fd4ce32ebc5f94f0e9a89cd1156160726a0a66095b6"
+  },
+  "crates": {
+    "path+file:///home/sirati/devel/rust/dictation-api/conformance/rust#ddp-conformance@0.1.0": {
+      "crateName": "ddp-conformance",
+      "version": "0.1.0",
+      "edition": "2021",
+      "sha256": null,
+      "source": {
+        "type": "local",
+        "path": "."
+      },
+      "features": [],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157",
+          "externCrateName": "serde_json"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [
+        {
+          "name": "ddp-conformance",
+          "path": "src/main.rs"
+        }
+      ],
+      "test": {
+        "features": [],
+        "dependencies": [
+          {
+            "packageId": "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157",
+            "externCrateName": "serde_json"
+          }
+        ],
+        "buildDependencies": [],
+        "build": null,
+        "crateBin": []
+      },
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "description": "Independent black-box Rust conformance suite for the Desktop Dictation Protocol (DDP) 1.0 RFC-Draft"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.19": {
+      "crateName": "itoa",
+      "version": "1.0.19",
+      "edition": "2021",
+      "sha256": "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "David Tolnay <dtolnay@gmail.com>"
+      ],
+      "description": "Fast integer primitive to string conversion",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/dtolnay/itoa"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.4": {
+      "crateName": "memchr",
+      "version": "2.8.4",
+      "edition": "2021",
+      "sha256": "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [
+        "alloc",
+        "std"
+      ],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "Andrew Gallant <jamslam@gmail.com>",
+        "bluss"
+      ],
+      "description": "Provides extremely fast (uses SIMD on x86_64, aarch64 and wasm32) routines for 1, 2 or 3 byte search and single substring search. ",
+      "homepage": "https://github.com/BurntSushi/memchr",
+      "license": "Unlicense OR MIT",
+      "repository": "https://github.com/BurntSushi/memchr"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230": {
+      "crateName": "serde_core",
+      "version": "1.0.230",
+      "edition": "2021",
+      "sha256": "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [
+        "std"
+      ],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "Erick Tryzelaar <erick.tryzelaar@gmail.com>",
+        "David Tolnay <dtolnay@gmail.com>"
+      ],
+      "description": "Serde traits only, with no support for derive -- use the `serde` crate instead",
+      "homepage": "https://serde.rs",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/serde-rs/serde"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#serde_json@1.0.157": {
+      "crateName": "serde_json",
+      "version": "1.0.157",
+      "edition": "2021",
+      "sha256": "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [
+        "default",
+        "std"
+      ],
+      "dependencies": [
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#itoa@1.0.19",
+          "externCrateName": "itoa"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#memchr@2.8.4",
+          "externCrateName": "memchr"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#serde_core@1.0.230",
+          "externCrateName": "serde_core"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#zmij@1.0.23",
+          "externCrateName": "zmij"
+        }
+      ],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "description": "A JSON serialization file format",
+      "license": "MIT OR Apache-2.0",
+      "repository": "https://github.com/serde-rs/json"
+    },
+    "registry+https://github.com/rust-lang/crates.io-index#zmij@1.0.23": {
+      "crateName": "zmij",
+      "version": "1.0.23",
+      "edition": "2021",
+      "sha256": "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b",
+      "source": {
+        "type": "crates-io"
+      },
+      "features": [],
+      "dependencies": [],
+      "buildDependencies": [],
+      "build": null,
+      "crateBin": [],
+      "procMacro": false,
+      "libPath": null,
+      "libName": null,
+      "libCrateTypes": [
+        "lib"
+      ],
+      "links": null,
+      "authors": [
+        "David Tolnay <dtolnay@gmail.com>"
+      ],
+      "description": "A double-to-string conversion algorithm based on Schubfach and xjb",
+      "license": "MIT",
+      "repository": "https://github.com/dtolnay/zmij"
+    }
+  }
+}
