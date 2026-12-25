@@ -110,10 +110,11 @@
         },
         {
           "type": "object",
-          "description": "Connection-level liveness heartbeat resetting the Provider connection's STALL_TIMEOUT without modifying session status.",
-          "required": ["op"],
+          "description": "Per-session keep-alive resetting that session's STALL_TIMEOUT and PROVIDER_TIMEOUT without modifying session status.",
+          "required": ["op", "session"],
           "properties": {
-            "op": { "const": "heartbeat" }
+            "op": { "const": "heartbeat" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
           }
         },
         {
@@ -174,15 +175,34 @@
         "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
         "captured": { "type": "boolean" },
         "target": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/ApplicationInfo" }, { "type": "null" }] },
+        "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] },
         "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
       },
-      "if": { "required": ["captured"], "properties": { "captured": { "const": false } } },
-      "then": {
-        "properties": {
-          "target": { "type": "null" },
-          "features": { "maxItems": 0 }
+      "allOf": [
+        {
+          "if": { "required": ["captured"], "properties": { "captured": { "const": false } } },
+          "then": {
+            "properties": {
+              "target": { "type": "null" },
+              "context": { "type": "null" },
+              "features": { "maxItems": 0 }
+            }
+          }
+        },
+        {
+          "if": {
+            "not": {
+              "required": ["features"],
+              "properties": { "features": { "contains": { "const": "context" } } }
+            }
+          },
+          "then": {
+            "properties": {
+              "context": { "type": "null" }
+            }
+          }
         }
-      }
+      ]
     },
     "ProviderEvent": {
       "oneOf": [
@@ -194,11 +214,21 @@
           ]
         },
         {
-          "description": "Notifies the Provider when a session's target changes (offer resolution or claim). Implicitly supersedes any pending end_requested.",
+          "description": "Notifies the Provider when a session's target changes (offer resolution or claim). Implicitly supersedes any pending end_requested and replaces any prior DictationContext.",
           "allOf": [
             { "$ref": "#/$defs/TargetBinding" },
             { "required": ["event"], "properties": { "event": { "const": "target_updated" } } }
           ]
+        },
+        {
+          "type": "object",
+          "description": "Atomically replaces or clears the Consumer-supplied context snapshot for a captured session.",
+          "required": ["event", "session", "context"],
+          "properties": {
+            "event": { "const": "context" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
+          }
         },
         {
           "type": "object",

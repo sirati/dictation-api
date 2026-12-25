@@ -64,7 +64,8 @@
           "description": "Explicit user intent to start a new dictation targeting this focused Consumer. Rejected with other_dictation_active when another dictation is capturing; never transfers a session.",
           "required": ["op"],
           "properties": {
-            "op": { "const": "start" }
+            "op": { "const": "start" },
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
           }
         },
         {
@@ -73,7 +74,8 @@
           "required": ["op", "session"],
           "properties": {
             "op": { "const": "accept" },
-            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
           }
         },
         {
@@ -98,7 +100,18 @@
           "description": "Explicit user intent to move another Application Instance's capturing dictation into this focused Consumer. Replies with SessionSnapshot.",
           "required": ["op"],
           "properties": {
-            "op": { "const": "claim" }
+            "op": { "const": "claim" },
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Atomically replace or clear the Consumer-supplied context snapshot for an owned Capturing or Processing session. Requires the context feature in hello.",
+          "required": ["op", "session", "context"],
+          "properties": {
+            "op": { "const": "context" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
           }
         },
         {
@@ -165,7 +178,7 @@
       }
     },
     "ConsumerReply": {
-      "description": "Reply payload for a Consumer command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; start/accept/claim -> SessionSnapshot; query_active -> ActiveStatusReply; end -> EndReply; decline/ack/cancel -> EmptyOk.",
+      "description": "Reply payload for a Consumer command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; start/accept/claim -> SessionSnapshot; query_active -> ActiveStatusReply; end -> EndReply; decline/context/ack/cancel -> EmptyOk.",
       "anyOf": [
         { "$ref": "ddp-common.schema.json#/$defs/HelloReply" },
         { "$ref": "#/$defs/SessionSnapshot" },

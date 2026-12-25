@@ -44,7 +44,7 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z][A-Za-z0-9_-]*)+@[1-9][0-9]{0,8}$"
     },
     "FeatureId": {
-      "description": "Core optional feature (visualization, live_transcript, end_intent) or versioned reverse-DNS extension (<reverse-dns>.<name>@<major>).",
+      "description": "Core optional feature (visualization, live_transcript, end_intent, context) or versioned reverse-DNS extension (<reverse-dns>.<name>@<major>).",
       "oneOf": [
         { "$ref": "#/$defs/OpenCode" },
         { "$ref": "#/$defs/ExtensionId" }
@@ -135,12 +135,44 @@
     },
     "LiveTranscript": {
       "type": "object",
-      "description": "Non-authoritative partial preview. Full preview is committed + tentative, bounded by MAX_FRAME_BYTES.",
-      "required": ["revision", "committed", "tentative"],
+      "description": "Non-authoritative full-snapshot preview replacing all earlier previews for the session. Any later revision MAY rewrite or shorten any part of prior text, including text previously sent in stable. Full preview is stable + tentative, bounded by MAX_FRAME_BYTES.",
+      "required": ["revision", "stable", "tentative"],
       "properties": {
         "revision": { "$ref": "#/$defs/PositiveSafeInt" },
-        "committed": { "type": "string" },
+        "stable": { "type": "string" },
         "tentative": { "type": "string" }
+      }
+    },
+    "ContextText": {
+      "type": "string",
+      "description": "Bounded plain-text context excerpt (at most 4096 UTF-8 octets, no ASCII control characters except HT, LF, and CR). Empty string means explicitly empty (for example, cursor at start of input); null or omission means not supplied.",
+      "maxLength": 4096,
+      "pattern": "^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]*$"
+    },
+    "DictationContext": {
+      "type": "object",
+      "description": "Optional Consumer-supplied context snapshot describing the active input target and surrounding view. All fields are optional and MUST be treated as untrusted plain text (no filesystem or network dereferencing).",
+      "properties": {
+        "field_kind": {
+          "description": "Open enumeration. Standard values: plain_text, chat, email, code, terminal, search, prompt.",
+          "oneOf": [{ "$ref": "#/$defs/OpenCode" }, { "type": "null" }]
+        },
+        "location": { "oneOf": [{ "$ref": "#/$defs/NonEmptyIdentifier" }, { "type": "null" }] },
+        "before_cursor": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
+        "selected": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
+        "after_cursor": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
+        "surrounding": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
+        "vocabulary": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/NonEmptyIdentifier" },
+              "uniqueItems": true,
+              "maxItems": 128
+            },
+            { "type": "null" }
+          ]
+        }
       }
     },
     "SessionPhase": {
