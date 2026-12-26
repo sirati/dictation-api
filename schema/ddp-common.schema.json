@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://dictationapi.org/schemas/ddp-common.schema.json",
-  "title": "Desktop Dictation Protocol 1.0 Common and Relay Schema",
+  "title": "Desktop Dictation Protocol 0.1 Common and Relay Schema",
   "description": "Shared primitive types, discovery file, feature identifiers, errors, and broker-relayed payloads. Decoders MUST ignore unrecognized object properties for minor-version forward compatibility.",
   "$defs": {
     "UInt32": {
@@ -65,7 +65,7 @@
         { "required": ["provider"], "properties": { "provider": { "type": "string" } } }
       ],
       "properties": {
-        "major": { "const": 1 },
+        "major": { "const": 0 },
         "minor": { "$ref": "#/$defs/UInt32" },
         "transport": { "enum": ["unix", "named_pipe"] },
         "consumer": { "type": ["string", "null"], "minLength": 1, "maxLength": 4096 },
@@ -227,7 +227,7 @@
       "type": "object",
       "required": ["major", "minor", "features"],
       "properties": {
-        "major": { "const": 1 },
+        "major": { "const": 0 },
         "minor": { "$ref": "#/$defs/UInt32" },
         "features": { "$ref": "#/$defs/FeatureList" }
       }

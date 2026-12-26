@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://dictationapi.org/schemas/ddp-consumer.schema.json",
-  "title": "Desktop Dictation Protocol 1.0 Consumer Protocol Schema",
+  "title": "Desktop Dictation Protocol 0.1 Consumer Protocol Schema",
   "description": "Machine-readable specification of every allowed wire frame exchanged between a Consumer application and the Broker.",
   "oneOf": [
     { "$ref": "#/$defs/ConsumerCommand" },
@@ -53,7 +53,7 @@
           "required": ["op", "major", "minor", "application"],
           "properties": {
             "op": { "const": "hello" },
-            "major": { "const": 1 },
+            "major": { "const": 0 },
             "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
             "application": { "$ref": "ddp-common.schema.json#/$defs/ApplicationInfo" },
             "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }

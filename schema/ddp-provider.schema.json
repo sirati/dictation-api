@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://dictationapi.org/schemas/ddp-provider.schema.json",
-  "title": "Desktop Dictation Protocol 1.0 Provider Protocol Schema",
+  "title": "Desktop Dictation Protocol 0.1 Provider Protocol Schema",
   "description": "Machine-readable specification of every allowed wire frame exchanged between a speech Provider and the Broker.",
   "oneOf": [
     { "$ref": "#/$defs/ProviderCommand" },
@@ -53,7 +53,7 @@
           "required": ["op", "major", "minor", "name"],
           "properties": {
             "op": { "const": "hello" },
-            "major": { "const": 1 },
+            "major": { "const": 0 },
             "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
             "name": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
             "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
