@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// TestPeer_Provider_Handshake_And_ForwardCompat black-box tests an external DDP 1.0 Provider
+// TestPeer_Provider_Handshake_And_ForwardCompat black-box tests an external DDP 0.1 Provider
 // binary (-ddp.provider-cmd / DDP_TEST_PROVIDER_CMD) against a minimal per-test scripted Unix
 // listener (NOT a Broker implementation). It verifies:
 //   - endpoint.json discovery via $DICTATION_API_HOME (§3.2)
@@ -56,10 +56,11 @@ func TestPeer_Provider_Handshake_And_ForwardCompat(t *testing.T) {
 	if hello.Kind != EnvelopeCommand || hello.Op != "hello" {
 		t.Fatalf("first provider frame MUST be hello command, got %s", string(hello.Raw))
 	}
-	if maj, err := parseExactInt64(hello.Obj["major"]); err != nil || maj != 1 {
-		t.Fatalf("provider hello.major MUST be 1, got %v", hello.Obj["major"])
+	if maj, err := parseExactInt64(hello.Obj["major"]); err != nil || maj != 0 {
+		t.Fatalf("provider hello.major MUST be 0, got %v", hello.Obj["major"])
 	}
-	if _, err := parseUInt32(hello.Obj["minor"]); err != nil {
+	peerMinor, err := parseUInt32(hello.Obj["minor"])
+	if err != nil {
 		t.Fatalf("provider hello.minor invalid: %v", err)
 	}
 	name, ok := hello.Obj["name"].(string)
@@ -79,8 +80,8 @@ func TestPeer_Provider_Handshake_And_ForwardCompat(t *testing.T) {
 	if err := peer.WriteJSON(map[string]any{
 		"id": hello.ID,
 		"ok": map[string]any{
-			"major":          1,
-			"minor":          0,
+			"major":          0,
+			"minor":          min(uint32(1), peerMinor),
 			"features":       negotiated,
 			"x_future_field": "must_be_ignored",
 		},
@@ -170,7 +171,7 @@ func TestPeer_Provider_Handshake_And_ForwardCompat(t *testing.T) {
 	_ = peer.WriteJSON(map[string]any{"event": "disconnected", "code": "broker_shutdown"}, 2*time.Second)
 }
 
-// TestPeer_Consumer_Handshake_And_ForwardCompat black-box tests an external DDP 1.0 Consumer
+// TestPeer_Consumer_Handshake_And_ForwardCompat black-box tests an external DDP 0.1 Consumer
 // binary (-ddp.consumer-cmd / DDP_TEST_CONSUMER_CMD) against a minimal per-test scripted Unix
 // listener. It verifies endpoint discovery, valid Consumer hello + ApplicationInfo (inline PNG,
 // no PIDs), and tolerance for unknown properties, open enums, and unrecognized events (§4.2).
@@ -213,8 +214,12 @@ func TestPeer_Consumer_Handshake_And_ForwardCompat(t *testing.T) {
 	if hello.Kind != EnvelopeCommand || hello.Op != "hello" {
 		t.Fatalf("first consumer frame MUST be hello command, got %s", string(hello.Raw))
 	}
-	if maj, err := parseExactInt64(hello.Obj["major"]); err != nil || maj != 1 {
-		t.Fatalf("consumer hello.major MUST be 1, got %v", hello.Obj["major"])
+	if maj, err := parseExactInt64(hello.Obj["major"]); err != nil || maj != 0 {
+		t.Fatalf("consumer hello.major MUST be 0, got %v", hello.Obj["major"])
+	}
+	peerMinor, err := parseUInt32(hello.Obj["minor"])
+	if err != nil {
+		t.Fatalf("consumer hello.minor invalid: %v", err)
 	}
 	appObj, ok := hello.Obj["application"].(map[string]any)
 	if !ok || ValidateApplicationInfo(appObj) != nil {
@@ -236,8 +241,8 @@ func TestPeer_Consumer_Handshake_And_ForwardCompat(t *testing.T) {
 	if err := peer.WriteJSON(map[string]any{
 		"id": hello.ID,
 		"ok": map[string]any{
-			"major":          1,
-			"minor":          0,
+			"major":          0,
+			"minor":          min(uint32(1), peerMinor),
 			"features":       negotiated,
 			"x_future_field": "ignore_me",
 		},
@@ -285,8 +290,8 @@ func setupScriptedEndpoint(t *testing.T) (string, string, string) {
 	consSock := filepath.Join(dir, "consumer.sock")
 	provSock := filepath.Join(dir, "provider.sock")
 	ep := map[string]any{
-		"major":     1,
-		"minor":     0,
+		"major":     0,
+		"minor":     1,
 		"transport": "unix",
 		"consumer":  consSock,
 		"provider":  provSock,

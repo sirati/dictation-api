@@ -4,8 +4,8 @@
 use serde_json::{json, Value};
 
 use crate::harness::{
-    consumer_hello, has_feature, provider_hello, start_captured_session, TestCase, TestEnv,
-    TestOutcome, TestRequirements, SHORT_TIMEOUT,
+    consumer_hello, has_feature, provider_hello, TestCase, TestEnv, TestOutcome, TestRequirements,
+    SHORT_TIMEOUT,
 };
 use crate::validate::{is_absent_or_null, validate_target_binding};
 use crate::{check, try_fail, try_outcome};
@@ -39,8 +39,8 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s07_resolve_end_unissued_and_stale_matrix",
             section: "§7.4",
-            title: "Verify resolve_end unissued request_id -> invalid_argument, stale accepted=true in Capturing -> invalid_state, stale false/Processing/Delivering -> {}",
-            rfc_ref: "RFC §7.4: Exact resolve_end stale vs unissued request_id state rules.",
+            title: "Verify resolve_end Starting -> invalid_state, unissued request_id -> invalid_argument, stale accepted=true in Capturing -> invalid_state, stale false/Processing/Delivering -> {}",
+            rfc_ref: "RFC §7.4: Exact resolve_end Starting, unissued, and stale request_id state rules.",
             req: TestRequirements::both_focus(),
             run: test_resolve_end_matrix,
         },
@@ -151,9 +151,33 @@ fn test_resolve_end_matrix(env: &mut TestEnv) -> TestOutcome {
         return TestOutcome::Skip("Broker did not negotiate end_intent".into());
     }
 
-    // 1) Unissued request_id (0 or > last_request_id) -> invalid_argument
+    // 0) Starting phase -> invalid_state (phase checked BEFORE request_id, §7.4)
     try_outcome!(env.focus_app(&app_a));
-    let (s1, _, _) = try_fail!(start_captured_session(&mut ca, &mut p, None));
+    let start_id = try_fail!(ca.send_cmd(json!({ "op": "start" })));
+    let (start_ev, _) = try_fail!(p.expect_event("start_session", SHORT_TIMEOUT));
+    let s1 = try_fail!(start_ev
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("start_session missing session"))
+    .to_string();
+    try_fail!(p.call_err(
+        json!({ "op": "resolve_end", "session": s1, "request_id": 1, "accepted": true }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_err(
+        json!({ "op": "resolve_end", "session": s1, "request_id": 1, "accepted": false }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_ok(
+        json!({ "op": "start_result", "session": s1, "accepted": true }),
+        SHORT_TIMEOUT,
+    ));
+    let (start_rep, _) = try_fail!(ca.read_reply(start_id, SHORT_TIMEOUT));
+    check!(start_rep.get("ok").is_some(), "start failed: {start_rep}");
+
+    // 1) In Capturing, unissued request_id (0 or > last_request_id) -> invalid_argument
     try_fail!(p.call_err(
         json!({ "op": "resolve_end", "session": s1, "request_id": 0, "accepted": true }),
         "invalid_argument",

@@ -12,7 +12,6 @@ use crate::harness::{
     TestOutcome, TestRequirements, SHORT_TIMEOUT,
 };
 use crate::validate::{validate_target_binding, MAX_FRAME_BYTES};
-use crate::wire::ReadEvent;
 use crate::{check, try_fail, try_outcome};
 
 pub fn tests() -> Vec<TestCase> {
@@ -68,8 +67,8 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s03_flat_mutually_exclusive_envelopes",
             section: "§3.5",
-            title: "Reject non-exclusive envelope combinations and peer-sent events",
-            rfc_ref: "RFC §3.5: Every frame uses one of four mutually exclusive flat shapes; peer sends commands only.",
+            title: "Close connection immediately on peer-sent non-command envelopes",
+            rfc_ref: "RFC §3.5: Peer-sent frame lacking UInt32 id or String op, or including ok/error/event, is a protocol error closing the connection immediately.",
             req: TestRequirements::consumer(),
             run: test_flat_mutually_exclusive_envelopes,
         },
@@ -179,7 +178,7 @@ fn test_split_endpoints(env: &mut TestEnv) -> TestOutcome {
     // Provider hello on Consumer socket must fail
     let mut c = try_fail!(env.connect_consumer());
     try_fail!(c.call_err(
-        json!({ "op": "hello", "major": 1, "minor": 0, "name": "Wrong Socket Provider" }),
+        json!({ "op": "hello", "major": 0, "minor": 1, "name": "Wrong Socket Provider" }),
         "invalid_argument",
         SHORT_TIMEOUT,
     ));
@@ -187,7 +186,7 @@ fn test_split_endpoints(env: &mut TestEnv) -> TestOutcome {
     let mut p = try_fail!(env.connect_provider());
     try_fail!(p.call_err(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.wrong.sock", "name": "Wrong" }
         }),
         "invalid_argument",
@@ -232,14 +231,14 @@ fn test_framing_cr_and_htab(env: &mut TestEnv) -> TestOutcome {
     // Raw CRLF must close connection
     let mut c1 = try_fail!(env.connect_consumer());
     try_fail!(c1.write_raw(
-        b"{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\r\n"
+        b"{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\r\n"
     ));
     try_fail!(c1.expect_closed(SHORT_TIMEOUT, Some("protocol_error")));
 
     // Embedded raw CR before LF must close connection
     let mut c2 = try_fail!(env.connect_consumer());
     try_fail!(c2.write_raw(
-        b"{\"id\":1,\r\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n"
+        b"{\"id\":1,\r\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n"
     ));
     try_fail!(c2.expect_closed(SHORT_TIMEOUT, Some("protocol_error")));
 
@@ -251,7 +250,7 @@ fn test_framing_cr_and_htab(env: &mut TestEnv) -> TestOutcome {
     // Raw HTAB (0x09) is allowed by frame-octet and JSON whitespace
     let mut c4 = try_fail!(env.connect_consumer());
     try_fail!(c4.write_raw(
-        b"{\t\"id\":1,\t\"op\":\"hello\",\t\"major\":1,\t\"minor\":0,\t\"application\":{\"id\":\"org.test.tab\",\"name\":\"Tab\"}\t}\n"
+        b"{\t\"id\":1,\t\"op\":\"hello\",\t\"major\":0,\t\"minor\":1,\t\"application\":{\"id\":\"org.test.tab\",\"name\":\"Tab\"}\t}\n"
     ));
     let (reply, _) = try_fail!(c4.read_reply(1, SHORT_TIMEOUT));
     check!(reply.get("ok").is_some(), "HTAB-formatted hello failed: {reply}");
@@ -260,7 +259,7 @@ fn test_framing_cr_and_htab(env: &mut TestEnv) -> TestOutcome {
 
 fn test_max_frame_bytes(env: &mut TestEnv) -> TestOutcome {
     // 1) Exact 1048576 octets including LF -> MUST succeed
-    let base = "{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"org.test.max\",\"name\":\"Max\"}}";
+    let base = "{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"org.test.max\",\"name\":\"Max\"}}";
     let mut exact = Vec::with_capacity(MAX_FRAME_BYTES);
     exact.extend_from_slice(base.as_bytes());
     exact.resize(MAX_FRAME_BYTES - 1, b' ');
@@ -295,39 +294,45 @@ fn test_max_frame_bytes(env: &mut TestEnv) -> TestOutcome {
 }
 
 fn test_flat_mutually_exclusive_envelopes(env: &mut TestEnv) -> TestOutcome {
+    // Pre-hello non-command envelopes MUST close immediately (§3.5).
+    let pre_hello_bad = [
+        json!({ "op": "hello", "major": 0, "minor": 1, "application": { "id": "a", "name": "A" } }),
+        json!({ "id": 1, "op": "hello", "ok": {} }),
+    ];
+    for (i, frame) in pre_hello_bad.iter().enumerate() {
+        let mut c = try_fail!(env.connect_consumer());
+        try_fail!(c.send_json(frame));
+        try_fail!(c
+            .expect_closed(SHORT_TIMEOUT, Some("protocol_error"))
+            .map_err(|e| format!("pre-hello bad envelope #{i} ({frame}) did not close connection: {e}")));
+    }
+
+    // Post-hello non-command envelopes: missing/non-UInt32 id, missing/non-String op,
+    // or including response/event keys (ok, error, event) MUST close immediately (§3.5).
     let bad_frames = [
+        json!({ "op": "query_active" }),
+        json!({ "id": -1, "op": "query_active" }),
+        json!({ "id": 4294967296_u64, "op": "query_active" }),
+        json!({ "id": 1.5, "op": "query_active" }),
+        json!({ "id": "2", "op": "query_active" }),
+        json!({ "id": null, "op": "query_active" }),
+        json!({ "id": 2 }),
+        json!({ "id": 2, "op": 123 }),
+        json!({ "id": 2, "op": null }),
         json!({ "id": 2, "op": "query_active", "ok": {} }),
         json!({ "id": 2, "op": "query_active", "error": { "code": "error", "message": "x" } }),
         json!({ "id": 2, "op": "query_active", "event": "active_cleared" }),
         json!({ "event": "active_cleared" }),
         json!({ "id": 2, "ok": {} }),
+        json!({ "id": 2, "error": { "code": "error", "message": "x" } }),
     ];
     for (i, frame) in bad_frames.iter().enumerate() {
         let mut c = try_fail!(env.connect_consumer());
         try_fail!(consumer_hello(&mut c, "org.test.env", "Env", &[]));
         try_fail!(c.send_json(frame));
-        // Rejecting a malformed envelope may return ApiError(invalid_argument) OR close with protocol_error.
-        match try_fail!(c.read_frame(SHORT_TIMEOUT)) {
-            ReadEvent::Eof => {}
-            ReadEvent::Frame(f) => {
-                let is_invalid = f
-                    .pointer("/error/code")
-                    .and_then(Value::as_str)
-                    == Some("invalid_argument");
-                let is_proto_disc = f.get("event").and_then(Value::as_str) == Some("disconnected")
-                    && f.get("code").and_then(Value::as_str) == Some("protocol_error");
-                check!(
-                    is_invalid || is_proto_disc,
-                    "bad envelope #{i} ({frame}) got unexpected response: {f}"
-                );
-                if is_proto_disc {
-                    try_fail!(c.expect_closed(SHORT_TIMEOUT, None));
-                }
-            }
-            ReadEvent::Timeout => {
-                return TestOutcome::Fail(format!("bad envelope #{i} ({frame}) timed out"));
-            }
-        }
+        try_fail!(c
+            .expect_closed(SHORT_TIMEOUT, Some("protocol_error"))
+            .map_err(|e| format!("bad envelope #{i} ({frame}) did not close connection: {e}")));
     }
     TestOutcome::Pass
 }
@@ -339,7 +344,7 @@ fn test_duplicate_inflight_id(env: &mut TestEnv) -> TestOutcome {
 
     // First verify reusing an id AFTER reply completes is legal
     try_fail!(c.send_json(&json!({
-        "id": 1, "op": "hello", "major": 1, "minor": 0,
+        "id": 1, "op": "hello", "major": 0, "minor": 1,
         "application": { "id": "org.test.dupid", "name": "DupId" }
     })));
     let (r1, _) = try_fail!(c.read_reply(1, SHORT_TIMEOUT));

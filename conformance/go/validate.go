@@ -245,8 +245,8 @@ func writePNGChunk(w *bytes.Buffer, typ string, data []byte) {
 // ValidateEndpointObject validates an Endpoint discovery JSON object per RFC-DRAFT §3.2.
 func ValidateEndpointObject(obj map[string]any) error {
 	maj, err := parseExactInt64(obj["major"])
-	if err != nil || maj != 1 {
-		return fmt.Errorf("endpoint.major must be 1, got %v", obj["major"])
+	if err != nil || maj != 0 {
+		return fmt.Errorf("endpoint.major must be 0, got %v", obj["major"])
 	}
 	if _, err := parseUInt32(obj["minor"]); err != nil {
 		return fmt.Errorf("endpoint.minor invalid: %w", err)
@@ -488,8 +488,8 @@ func validateStatusBase(obj map[string]any) error {
 // ValidateHelloReply validates HelloReply per RFC-DRAFT §4.1.
 func ValidateHelloReply(obj map[string]any) (uint32, []string, error) {
 	maj, err := parseExactInt64(obj["major"])
-	if err != nil || maj != 1 {
-		return 0, nil, fmt.Errorf("HelloReply.major must be 1, got %v", obj["major"])
+	if err != nil || maj != 0 {
+		return 0, nil, fmt.Errorf("HelloReply.major must be 0, got %v", obj["major"])
 	}
 	minor, err := parseUInt32(obj["minor"])
 	if err != nil {

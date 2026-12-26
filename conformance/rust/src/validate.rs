@@ -12,7 +12,7 @@ pub const MAX_CONTEXT_VOCABULARY: usize = 128;
 pub const MAX_FEATURES: usize = 64;
 pub const MAX_VISUALIZATION_BANDS: usize = 16;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
-pub const MAX_JSON_NESTING: usize = 64;
+pub const MAX_JSON_DEPTH: usize = 32;
 
 /// Validate a raw NDJSON wire line (including trailing `0x0A`) per RFC §3.5 and §2.1 I-JSON.
 /// Enforces byte length and frame-octet checks BEFORE UTF-8 decoding and JSON parsing.
@@ -100,9 +100,6 @@ impl<'a> StrictJsonScanner<'a> {
     }
 
     fn parse_value(&mut self, depth: usize) -> Result<(), String> {
-        if depth > MAX_JSON_NESTING {
-            return Err("JSON nesting depth exceeded".into());
-        }
         self.skip_ws();
         match self.peek() {
             Some(b'{') => self.parse_object(depth + 1),
@@ -121,6 +118,9 @@ impl<'a> StrictJsonScanner<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds MAX_JSON_DEPTH ({MAX_JSON_DEPTH})"));
+        }
         self.next(); // '{'
         self.skip_ws();
         let mut keys = HashSet::new();
@@ -152,6 +152,9 @@ impl<'a> StrictJsonScanner<'a> {
     }
 
     fn parse_array(&mut self, depth: usize) -> Result<(), String> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeds MAX_JSON_DEPTH ({MAX_JSON_DEPTH})"));
+        }
         self.next(); // '['
         self.skip_ws();
         if self.peek() == Some(b']') {
@@ -608,8 +611,8 @@ pub fn validate_session_status(v: &Value) -> Result<(), String> {
 
 pub fn validate_endpoint_doc(v: &Value) -> Result<(), String> {
     let obj = v.as_object().ok_or("endpoint.json must be an object")?;
-    if obj.get("major").and_then(Value::as_u64) != Some(1) {
-        return Err("endpoint.json major must be 1".into());
+    if obj.get("major").and_then(Value::as_u64) != Some(0) {
+        return Err("endpoint.json major must be 0".into());
     }
     let minor = obj.get("minor").ok_or("endpoint.json minor missing")?;
     if !is_uint32(minor) {

@@ -20,6 +20,7 @@ import (
 // Normative bounds and timeouts from RFC-DRAFT §8.3.
 const (
 	MaxFrameBytes         = 1048576 // 1 MiB including trailing LF (%x0A)
+	MaxJSONDepth          = 32      // Nested JSON containers
 	MaxIconBytes          = 65536   // 64 KiB decoded PNG
 	MaxIconBase64Chars    = 87384   // Standard Base64 max chars for 65536 bytes
 	MaxIconDimension      = 256     // 1..=256 pixels
@@ -435,7 +436,7 @@ func ValidateIJSONObject(data []byte) error {
 	if p.pos >= len(p.b) || p.b[p.pos] != '{' {
 		return errors.New("top-level I-JSON frame must be a JSON object")
 	}
-	if err := p.parseObject(0); err != nil {
+	if err := p.parseObject(1); err != nil {
 		return err
 	}
 	p.skipWS()
@@ -444,8 +445,6 @@ func ValidateIJSONObject(data []byte) error {
 	}
 	return nil
 }
-
-const maxIJSONDepth = 128
 
 type ijsonParser struct {
 	b   []byte
@@ -464,9 +463,6 @@ func (p *ijsonParser) skipWS() {
 }
 
 func (p *ijsonParser) parseValue(depth int) error {
-	if depth > maxIJSONDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
 	p.skipWS()
 	if p.pos >= len(p.b) {
 		return errors.New("unexpected end of JSON input")
@@ -494,8 +490,8 @@ func (p *ijsonParser) parseValue(depth int) error {
 }
 
 func (p *ijsonParser) parseObject(depth int) error {
-	if depth > maxIJSONDepth {
-		return errors.New("JSON nesting depth exceeded")
+	if depth > MaxJSONDepth {
+		return fmt.Errorf("JSON nesting depth exceeds MAX_JSON_DEPTH (%d)", MaxJSONDepth)
 	}
 	p.pos++ // consume '{'
 	p.skipWS()
@@ -543,8 +539,8 @@ func (p *ijsonParser) parseObject(depth int) error {
 }
 
 func (p *ijsonParser) parseArray(depth int) error {
-	if depth > maxIJSONDepth {
-		return errors.New("JSON nesting depth exceeded")
+	if depth > MaxJSONDepth {
+		return fmt.Errorf("JSON nesting depth exceeds MAX_JSON_DEPTH (%d)", MaxJSONDepth)
 	}
 	p.pos++ // consume '['
 	p.skipWS()

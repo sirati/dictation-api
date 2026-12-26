@@ -1,4 +1,4 @@
-//! Independent black-box Rust conformance suite for the Desktop Dictation Protocol (DDP) 1.0.
+//! Independent black-box Rust conformance suite for the Desktop Dictation Protocol (DDP) 0.1.
 
 pub mod harness;
 pub mod png;

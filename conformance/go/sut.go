@@ -20,10 +20,12 @@ import (
 
 // SUTConfig holds black-box SUT connection details and optional external hooks.
 type SUTConfig struct {
-	EndpointFile string
-	HomeDir      string
-	ConsumerSock string
-	ProviderSock string
+	EndpointFile   string
+	HomeDir        string
+	ConsumerSock   string
+	ProviderSock   string
+	BrokerMinor    uint32
+	HasBrokerMinor bool
 
 	FocusCmd     string
 	PolicyCmd    string
@@ -82,6 +84,10 @@ func LoadSUTConfig() (*SUTConfig, error) {
 		}
 		if err := ValidateEndpointObject(obj); err != nil {
 			return nil, fmt.Errorf("invalid %s: %w", cfg.EndpointFile, err)
+		}
+		if minor, err := parseUInt32(obj["minor"]); err == nil {
+			cfg.BrokerMinor = minor
+			cfg.HasBrokerMinor = true
 		}
 		if obj["transport"] != "unix" {
 			return nil, fmt.Errorf("unsupported endpoint transport %v (suite targets AF_UNIX)", obj["transport"])

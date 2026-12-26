@@ -174,7 +174,7 @@ func TestLive_Sec9_Policy_Limits_LimitExceeded(t *testing.T) {
 
 		c2 := dialDirect(t, consSock)
 		f, _, err := c2.Call("hello", map[string]any{
-			"major": 1, "minor": 0,
+			"major": 0, "minor": 1,
 			"application": map[string]any{"id": "org.conformance.lim2", "name": "Lim2"},
 		}, 3*time.Second)
 		if err != nil {

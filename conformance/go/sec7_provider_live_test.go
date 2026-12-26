@@ -135,6 +135,7 @@ func TestLive_Sec7_StartSession_And_StartResult_Validation(t *testing.T) {
 
 // TestLive_Sec7_ResolveEnd_Unissued_And_Stale_Rules verifies every normative branch of
 // RFC-DRAFT §7.4 resolve_end:
+// - in Starting -> invalid_state (phase checked before request_id)
 // - request_id > last_request_id -> invalid_argument
 // - stale request_id <= last_request_id in Capturing with accepted=true -> invalid_state
 // - stale request_id <= last_request_id in Capturing with accepted=false -> no-op {}
@@ -155,9 +156,30 @@ func TestLive_Sec7_ResolveEnd_Unissued_And_Stale_Rules(t *testing.T) {
 		t.Skip("Broker declined end_intent feature")
 	}
 
-	sessID, _, _ := startCapturedSession(t, cfg, prov, cA, appA.PID, "app-reA", nil)
+	// 0. In Starting, resolve_end MUST fail with invalid_state (phase checked before request_id, §7.4).
+	cfg.FocusSet(t, appA.PID, "app-reA")
+	startID, err := cA.SendCmd("start", nil)
+	if err != nil {
+		t.Fatalf("send start: %v", err)
+	}
+	startEv, _ := waitForEvent(t, prov, "start_session", 3*time.Second)
+	sessID := startEv.Obj["session"].(string)
 
-	// 1. Unissued request_id (1 > last_request_id=0) MUST fail invalid_argument.
+	mustCallError(t, prov, "resolve_end", map[string]any{
+		"session": sessID, "request_id": 1, "accepted": true,
+	}, "invalid_state")
+	mustCallError(t, prov, "resolve_end", map[string]any{
+		"session": sessID, "request_id": 1, "accepted": false,
+	}, "invalid_state")
+
+	mustCallOK(t, prov, "start_result", map[string]any{"session": sessID, "accepted": true})
+	startReply, _, err := cA.ReadReply(startID, 3*time.Second)
+	if err != nil {
+		t.Fatalf("read start reply: %v", err)
+	}
+	expectOK(t, startReply)
+
+	// 1. In Capturing, unissued request_id (1 > last_request_id=0) MUST fail invalid_argument.
 	mustCallError(t, prov, "resolve_end", map[string]any{
 		"session": sessID, "request_id": 1, "accepted": true,
 	}, "invalid_argument")

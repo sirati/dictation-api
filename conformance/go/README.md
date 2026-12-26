@@ -1,6 +1,6 @@
-# Desktop Dictation Protocol (DDP) 1.0 Go conformance suite
+# Desktop Dictation Protocol (DDP) 0.1 Go conformance suite
 
-An independent, black-box, zero-dependency Go conformance test suite for the Desktop Dictation Protocol 1.0 RFC-Draft. It tests any DDP 1.0 implementation (Rust, Go, C, Python, TypeScript, or others) strictly over `AF_UNIX` `SOCK_STREAM` local IPC and `$DICTATION_API_HOME/endpoint.json`.
+An independent, black-box, zero-dependency Go conformance test suite for the Desktop Dictation Protocol 0.1 RFC-Draft. It tests any DDP 0.1 implementation (Rust, Go, C, Python, TypeScript, or others) strictly over `AF_UNIX` `SOCK_STREAM` local IPC and `$DICTATION_API_HOME/endpoint.json`.
 
 ## Design
 
@@ -17,8 +17,8 @@ An independent, black-box, zero-dependency Go conformance test suite for the Des
 - [harness_test.go](harness_test.go): `TestMain`, offline/live mode gating, and transparent command helpers.
 - [sec2_types_offline_test.go](sec2_types_offline_test.go): Offline self-tests for §2 types, I-JSON, ABNF, UTF-8 octet bounds, PNG/IHDR `65536` vs `65537` byte boundary, `ContextText`, all RFC JSON examples, and Unix socket proxy loopback.
 - [sec2_types_live_test.go](sec2_types_live_test.go): Live Broker tests for §2 (`icon_png`, UTF-8 octet bounds, `FeatureList`, no PIDs on wire).
-- [sec3_transport_live_test.go](sec3_transport_live_test.go): Live Broker tests for §3 (`endpoint.json` and `0700`/`0600` permissions, raw framing, `MAX_FRAME_BYTES`, envelopes, duplicate in-flight `id`, async out-of-order replies, response-before-event ordering, slow-consumer queue bounds, graceful shutdown).
-- [sec4_versioning_live_test.go](sec4_versioning_live_test.go): Live Broker tests for §4 (pre-`hello` `not_authorized`, duplicate `hello`, `HELLO_TIMEOUT`, `major != 1` before v1 schema check, minor negotiation, unknown properties, open enums, unknown `op`, feature intersection and event suppression).
+- [sec3_transport_live_test.go](sec3_transport_live_test.go): Live Broker tests for §3 (`endpoint.json` and `0700`/`0600` permissions, raw framing, `MAX_FRAME_BYTES`, `MAX_JSON_DEPTH`, peer non-command envelopes, duplicate in-flight `id`, async out-of-order replies, response-before-event ordering, slow-consumer queue bounds, graceful shutdown).
+- [sec4_versioning_live_test.go](sec4_versioning_live_test.go): Live Broker tests for §4 (pre-`hello` `not_authorized`, duplicate `hello` before payload inspection, `HELLO_TIMEOUT`, missing/non-UInt32 `major` retry, `major != 0` before 0.1 schema check, minor negotiation, unknown properties, open enums, unknown `op`, feature intersection and event suppression).
 - [sec5_lifecycle_live_test.go](sec5_lifecycle_live_test.go): Live Broker tests for §5 (concurrency invariant and `>= 8` overlapping sessions, full 4-phase disconnect matrix, visualization bounds and `<= 30 Hz` throttling, monotonic full-replacement `LiveTranscript`, `ProviderStatus` vs `SessionStatus`, per-session `heartbeat` and `STALL_TIMEOUT` / `PROVIDER_TIMEOUT`, empty `Transcript` + `submit` rules, `DictationContext` bounds and asymmetric feature filter).
 - [sec6_consumer_live_test.go](sec6_consumer_live_test.go): Live Broker tests for §6 (`start` focus-before-session-state, conflicts, target retention, `START_TIMEOUT`, `offer`/`accept`/`decline` siblings and fast-`complete` buffering, `query_active`/`active_cleared`/`claim` scoping and anti-probing budgets, `end` direct reply and auto-accept ordering, `ack`, `cancel`, `DELIVERY_TIMEOUT`).
 - [sec7_provider_live_test.go](sec7_provider_live_test.go): Live Broker tests for §7 (`begin` conflicts and uncaptured flow, `start_session`/`start_result` and Broker-triggered sessions, `resolve_end` unissued and stale rules, Provider session ownership isolation).
@@ -37,7 +37,7 @@ go test -v -race ./...
 
 ### Live Broker mode
 
-Point the suite at a running DDP 1.0 Broker via flags or environment variables:
+Point the suite at a running DDP 0.1 Broker via flags or environment variables:
 
 ```bash
 # Via endpoint.json or $DICTATION_API_HOME

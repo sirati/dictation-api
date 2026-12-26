@@ -27,6 +27,9 @@ func TestSec2_IJSON_Validation(t *testing.T) {
 		{"tab_as_json_whitespace", "{\"id\":\t1,\"op\":\"query_active\"}"},
 		{"nested_distinct_keys", `{"a":{"x":1,"y":2},"b":{"x":1}}`},
 		{"utf8_multibyte", `{"id":1,"op":"hello","name":"日本語🎤"}`},
+		{"exact_max_depth_32_empty_obj", strings.Repeat(`{"a":`, 31) + `{}` + strings.Repeat(`}`, 31)},
+		{"exact_max_depth_32_with_scalar", strings.Repeat(`{"a":`, 32) + `1` + strings.Repeat(`}`, 32)},
+		{"exact_max_depth_32_obj_and_arrays", `{"a":` + strings.Repeat(`[`, 31) + `1` + strings.Repeat(`]`, 31) + `}`},
 	}
 	for _, tc := range valid {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
@@ -59,6 +62,9 @@ func TestSec2_IJSON_Validation(t *testing.T) {
 		{"overflow_inf_number", []byte(`{"id":1,"x":1e500}`)},
 		{"raw_cr_in_whitespace", []byte("{\"id\":1}\r")},
 		{"raw_nul_in_string", []byte("{\"a\":\"\x00\"}")},
+		{"depth_33_empty_obj", []byte(strings.Repeat(`{"a":`, 32) + `{}` + strings.Repeat(`}`, 32))},
+		{"depth_33_with_scalar", []byte(strings.Repeat(`{"a":`, 33) + `1` + strings.Repeat(`}`, 33))},
+		{"depth_33_obj_and_arrays", []byte(`{"a":` + strings.Repeat(`[`, 32) + `1` + strings.Repeat(`]`, 32) + `}`)},
 		{"deep_nesting_200", []byte(strings.Repeat(`{"a":`, 200) + `1` + strings.Repeat(`}`, 200))},
 	}
 	for _, tc := range invalidIJSON {
@@ -340,14 +346,25 @@ func TestSec2_ContextText_And_DictationContext(t *testing.T) {
 func TestSec2_RFC_WireExamples(t *testing.T) {
 	// §3.2 Endpoint discovery examples (Unix and Windows Named Pipe).
 	endpointExamples := []string{
-		`{"major":1,"minor":0,"transport":"unix","consumer":"/run/user/1000/dictation-api/consumer.sock","provider":"/run/user/1000/dictation-api/provider.sock"}`,
-		`{"major":1,"minor":0,"transport":"named_pipe","consumer":"\\\\.\\pipe\\dictation-api-S-1-5-21-1234567890-1001-consumer","provider":"\\\\.\\pipe\\dictation-api-S-1-5-21-1234567890-1001-provider"}`,
+		`{"major":0,"minor":1,"transport":"unix","consumer":"/run/user/1000/dictation-api/consumer.sock","provider":"/run/user/1000/dictation-api/provider.sock"}`,
+		`{"major":0,"minor":1,"transport":"named_pipe","consumer":"\\\\.\\pipe\\dictation-api-S-1-5-21-1234567890-1001-consumer","provider":"\\\\.\\pipe\\dictation-api-S-1-5-21-1234567890-1001-provider"}`,
 	}
 	for i, raw := range endpointExamples {
 		obj := decodeMustIJSON(t, raw)
 		if err := ValidateEndpointObject(obj); err != nil {
 			t.Errorf("endpoint example %d failed: %v", i, err)
 		}
+	}
+	if err := ValidateEndpointObject(decodeMustIJSON(t, `{"major":1,"minor":0,"transport":"unix","consumer":"/run/user/1000/dictation-api/consumer.sock"}`)); err == nil {
+		t.Errorf("ValidateEndpointObject accepted unsupported major=1")
+	}
+
+	// §4.1 / §6.1 HelloReply validation (major == 0).
+	if minor, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":0,"minor":1,"features":["visualization","live_transcript","end_intent","context"]}`)); err != nil || minor != 1 {
+		t.Errorf("RFC HelloReply example failed: minor=%d err=%v", minor, err)
+	}
+	if _, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":1,"minor":0,"features":[]}`)); err == nil {
+		t.Errorf("ValidateHelloReply accepted unsupported major=1")
 	}
 
 	// §3.5 Wire envelope examples.

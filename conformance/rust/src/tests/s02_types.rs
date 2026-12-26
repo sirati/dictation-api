@@ -99,11 +99,11 @@ pub fn tests() -> Vec<TestCase> {
 fn test_ijson_duplicate_keys_rejected(env: &mut TestEnv) -> TestOutcome {
     let cases = [
         // Top-level duplicate key
-        b"{\"id\":1,\"op\":\"hello\",\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n".as_slice(),
+        b"{\"id\":1,\"op\":\"hello\",\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n".as_slice(),
         // Nested duplicate key
-        b"{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"id\":\"b\",\"name\":\"A\"}}\n".as_slice(),
+        b"{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"id\":\"b\",\"name\":\"A\"}}\n".as_slice(),
         // Escaped duplicate key ("op" == "\u006fp")
-        b"{\"id\":1,\"op\":\"hello\",\"\\u006fp\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n".as_slice(),
+        b"{\"id\":1,\"op\":\"hello\",\"\\u006fp\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"A\"}}\n".as_slice(),
     ];
     for (i, payload) in cases.iter().enumerate() {
         let mut c = try_fail!(env.connect_consumer());
@@ -118,8 +118,8 @@ fn test_ijson_duplicate_keys_rejected(env: &mut TestEnv) -> TestOutcome {
 
 fn test_ijson_unpaired_surrogates_rejected(env: &mut TestEnv) -> TestOutcome {
     let cases = [
-        b"{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"bad\\uD800\"}}\n".as_slice(),
-        b"{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"bad\\uDC00\"}}\n".as_slice(),
+        b"{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"bad\\uD800\"}}\n".as_slice(),
+        b"{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"bad\\uDC00\"}}\n".as_slice(),
     ];
     for (i, payload) in cases.iter().enumerate() {
         let mut c = try_fail!(env.connect_consumer());
@@ -141,8 +141,8 @@ fn test_case_sensitive_keys_and_values(env: &mut TestEnv) -> TestOutcome {
     try_fail!(c2.call_err(
         json!({
             "op": "hello",
-            "MAJOR": 1,
-            "minor": 0,
+            "MAJOR": 0,
+            "minor": 1,
             "application": { "id": "org.test.case", "name": "Case" }
         }),
         "invalid_argument",
@@ -154,15 +154,15 @@ fn test_case_sensitive_keys_and_values(env: &mut TestEnv) -> TestOutcome {
 fn test_primitive_bounds(env: &mut TestEnv) -> TestOutcome {
     let mut c = try_fail!(env.connect_consumer());
     let bad_hellos = [
-        json!({"op":"hello","major":1,"minor":-1,"application":{"id":"a","name":"A"}}),
-        json!({"op":"hello","major":1,"minor":4294967296_u64,"application":{"id":"a","name":"A"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"","name":"A"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a","name":""}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a\tb","name":"A"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a\nb","name":"A"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"A\u{0000}B"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"A\u{007f}B"}}),
-        json!({"op":"hello","major":1,"minor":0,"application":{"id":"a"}}),
+        json!({"op":"hello","major":0,"minor":-1,"application":{"id":"a","name":"A"}}),
+        json!({"op":"hello","major":0,"minor":4294967296_u64,"application":{"id":"a","name":"A"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"","name":"A"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a","name":""}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a\tb","name":"A"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a\nb","name":"A"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"A\u{0000}B"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"A\u{007f}B"}}),
+        json!({"op":"hello","major":0,"minor":1,"application":{"id":"a"}}),
     ];
     for (i, cmd) in bad_hellos.iter().enumerate() {
         try_fail!(c.call_err(cmd.clone(), "invalid_argument", SHORT_TIMEOUT)
@@ -181,7 +181,7 @@ fn test_utf8_octet_limits_vs_codepoints(env: &mut TestEnv) -> TestOutcome {
     let mut c = try_fail!(env.connect_consumer());
     try_fail!(c.call_err(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.utf8", "name": too_long_260_bytes }
         }),
         "invalid_argument",
@@ -189,7 +189,7 @@ fn test_utf8_octet_limits_vs_codepoints(env: &mut TestEnv) -> TestOutcome {
     ));
     try_fail!(c.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.utf8", "name": ok_256_bytes }
         }),
         SHORT_TIMEOUT,
@@ -198,12 +198,12 @@ fn test_utf8_octet_limits_vs_codepoints(env: &mut TestEnv) -> TestOutcome {
     // Provider name
     let mut p = try_fail!(env.connect_provider());
     try_fail!(p.call_err(
-        json!({ "op": "hello", "major": 1, "minor": 0, "name": too_long_260_bytes }),
+        json!({ "op": "hello", "major": 0, "minor": 1, "name": too_long_260_bytes }),
         "invalid_argument",
         SHORT_TIMEOUT,
     ));
     try_fail!(p.call_ok(
-        json!({ "op": "hello", "major": 1, "minor": 0, "name": ok_256_bytes }),
+        json!({ "op": "hello", "major": 0, "minor": 1, "name": ok_256_bytes }),
         SHORT_TIMEOUT,
     ));
     TestOutcome::Pass
@@ -235,7 +235,7 @@ fn test_abnf_open_code_and_ext_id(env: &mut TestEnv) -> TestOutcome {
     for feat in invalid_features {
         try_fail!(c.call_err(
             json!({
-                "op": "hello", "major": 1, "minor": 0,
+                "op": "hello", "major": 0, "minor": 1,
                 "application": { "id": "org.test.abnf", "name": "ABNF" },
                 "features": [feat]
             }),
@@ -250,7 +250,7 @@ fn test_abnf_open_code_and_ext_id(env: &mut TestEnv) -> TestOutcome {
     check!(ext_128.len() == 128, "ext_128 len");
     try_fail!(c.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.abnf", "name": "ABNF" },
             "features": ["a", open_64, "org.Example-1.ext_2@999999999", ext_128]
         }),
@@ -261,10 +261,20 @@ fn test_abnf_open_code_and_ext_id(env: &mut TestEnv) -> TestOutcome {
 
 fn test_feature_list_uniqueness_and_max_64(env: &mut TestEnv) -> TestOutcome {
     let mut c = try_fail!(env.connect_consumer());
+    // Explicit `features: null` MUST fail invalid_argument (RFC §6.1)
+    try_fail!(c.call_err(
+        json!({
+            "op": "hello", "major": 0, "minor": 1,
+            "application": { "id": "org.test.fl", "name": "FL" },
+            "features": null
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
     // Duplicate entry rejected
     try_fail!(c.call_err(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.fl", "name": "FL" },
             "features": ["visualization", "visualization"]
         }),
@@ -275,7 +285,7 @@ fn test_feature_list_uniqueness_and_max_64(env: &mut TestEnv) -> TestOutcome {
     let feats_65: Vec<String> = (0..65).map(|i| format!("feat_{i}")).collect();
     try_fail!(c.call_err(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.fl", "name": "FL" },
             "features": feats_65
         }),
@@ -286,7 +296,7 @@ fn test_feature_list_uniqueness_and_max_64(env: &mut TestEnv) -> TestOutcome {
     let feats_64: Vec<String> = (0..64).map(|i| format!("feat_{i}")).collect();
     try_fail!(c.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.fl", "name": "FL" },
             "features": feats_64
         }),
@@ -310,7 +320,7 @@ fn test_icon_png_valid_boundaries(env: &mut TestEnv) -> TestOutcome {
         let mut c = try_fail!(env.connect_consumer());
         try_fail!(c.call_ok(
             json!({
-                "op": "hello", "major": 1, "minor": 0,
+                "op": "hello", "major": 0, "minor": 1,
                 "application": { "id": "org.test.icon", "name": "Icon", "icon_png": icon }
             }),
             SHORT_TIMEOUT,
@@ -332,7 +342,7 @@ fn test_icon_png_rejects_oversized_and_bad_dimensions(env: &mut TestEnv) -> Test
     for (label, b64) in bad_vectors {
         try_fail!(c.call_err(
             json!({
-                "op": "hello", "major": 1, "minor": 0,
+                "op": "hello", "major": 0, "minor": 1,
                 "application": { "id": "org.test.icon", "name": "Icon", "icon_png": b64 }
             }),
             "invalid_argument",
@@ -372,7 +382,7 @@ fn test_icon_png_rejects_malformed_and_dangerous(env: &mut TestEnv) -> TestOutco
     for (label, icon) in vectors {
         try_fail!(c.call_err(
             json!({
-                "op": "hello", "major": 1, "minor": 0,
+                "op": "hello", "major": 0, "minor": 1,
                 "application": { "id": "org.test.icon", "name": "Icon", "icon_png": icon }
             }),
             "invalid_argument",

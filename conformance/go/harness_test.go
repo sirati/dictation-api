@@ -100,8 +100,8 @@ func allCoreFeatures() []string {
 func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []string) (uint32, []string) {
 	t.Helper()
 	fields := map[string]any{
-		"major": 1,
-		"minor": 0,
+		"major": 0,
+		"minor": 1,
 		"application": map[string]any{
 			"id":   appID,
 			"name": appName,
@@ -128,8 +128,8 @@ func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []stri
 func helloProvider(t *testing.T, c *Conn, name string, features []string) (uint32, []string) {
 	t.Helper()
 	fields := map[string]any{
-		"major": 1,
-		"minor": 0,
+		"major": 0,
+		"minor": 1,
 		"name":  name,
 	}
 	if features != nil {

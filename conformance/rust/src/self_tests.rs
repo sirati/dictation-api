@@ -146,10 +146,26 @@ pub fn check_ijson_and_wire_framing() -> Result<(), String> {
 
     // Valid surrogate pair (U+1F980 crab emoji = \uD83E\uDD80) MUST be accepted
     validate_ijson_object("{\"emoji\":\"\\uD83E\\uDD80\"}")?;
-    // Deep nesting > MAX_JSON_NESTING rejected
-    let deep = format!("{}1{}", "{\"a\":".repeat(70), "}".repeat(70));
-    if validate_ijson_object(&deep).is_ok() {
-        return Err("accepted excessively nested JSON".into());
+
+    // Exact MAX_JSON_DEPTH (32 nested containers) MUST be accepted; 33 MUST be rejected.
+    let ok_obj_32 = format!("{}{}", "{\"a\":".repeat(31), "{}".to_string() + &"}".repeat(31));
+    validate_ijson_object(&ok_obj_32)?;
+    let ok_val_32 = format!("{}1{}", "{\"a\":".repeat(32), "}".repeat(32));
+    validate_ijson_object(&ok_val_32)?;
+    let ok_arr_32 = format!("{{\"a\":{}1{}}}", "[".repeat(31), "]".repeat(31));
+    validate_ijson_object(&ok_arr_32)?;
+
+    let bad_obj_33 = format!("{}{}", "{\"a\":".repeat(32), "{}".to_string() + &"}".repeat(32));
+    if validate_ijson_object(&bad_obj_33).is_ok() {
+        return Err("accepted 33 nested JSON objects (> MAX_JSON_DEPTH=32)".into());
+    }
+    let bad_val_33 = format!("{}1{}", "{\"a\":".repeat(33), "}".repeat(33));
+    if validate_ijson_object(&bad_val_33).is_ok() {
+        return Err("accepted 33 nested JSON containers with scalar (> MAX_JSON_DEPTH=32)".into());
+    }
+    let bad_arr_33 = format!("{{\"a\":{}1{}}}", "[".repeat(32), "]".repeat(32));
+    if validate_ijson_object(&bad_arr_33).is_ok() {
+        return Err("accepted 33 nested JSON object+array containers (> MAX_JSON_DEPTH=32)".into());
     }
     Ok(())
 }
@@ -318,20 +334,30 @@ pub fn check_payload_validators() -> Result<(), String> {
         "vocabulary": ["DDP", "IHDR"]
     }))?;
     validate_endpoint_doc(&json!({
-        "major": 1,
-        "minor": 0,
+        "major": 0,
+        "minor": 1,
         "transport": "unix",
         "consumer": "/run/user/1000/dictation-api/consumer.sock",
         "provider": "/run/user/1000/dictation-api/provider.sock"
     }))?;
     validate_endpoint_doc(&json!({
-        "major": 1,
-        "minor": 0,
+        "major": 0,
+        "minor": 1,
         "transport": "named_pipe",
         "consumer": r"\\.\pipe\ddp-consumer",
         "provider": null
     }))?;
-    if validate_endpoint_doc(&json!({ "major": 1, "minor": 0, "transport": "unix" })).is_ok() {
+    if validate_endpoint_doc(&json!({
+        "major": 1,
+        "minor": 0,
+        "transport": "unix",
+        "consumer": "/run/user/1000/dictation-api/consumer.sock"
+    }))
+    .is_ok()
+    {
+        return Err("Endpoint accepted unsupported major=1".into());
+    }
+    if validate_endpoint_doc(&json!({ "major": 0, "minor": 1, "transport": "unix" })).is_ok() {
         return Err("Endpoint accepted with neither consumer nor provider".into());
     }
     validate_broker_frame_envelope(&json!({ "id": 1, "ok": {} }))?;
@@ -385,7 +411,7 @@ pub fn check_raw_conn_loopback() -> Result<(), String> {
         let n = s.read(&mut buf).expect("read");
         assert!(buf[..n].ends_with(b"\n"));
         // Write reply in two fragmented chunks to test line assembly
-        let reply = b"{\"id\":1,\"ok\":{\"major\":1,\"minor\":0,\"features\":[]}}\n";
+        let reply = b"{\"id\":1,\"ok\":{\"major\":0,\"minor\":1,\"features\":[]}}\n";
         s.write_all(&reply[..15]).expect("w1");
         s.flush().expect("f1");
         thread::sleep(Duration::from_millis(10));
@@ -399,12 +425,12 @@ pub fn check_raw_conn_loopback() -> Result<(), String> {
     let mut conn = RawConn::connect(&sock, PeerRole::Consumer, None)?;
     let (ok, _) = conn.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.loop", "name": "Loop" }
         }),
         Duration::from_secs(2),
     )?;
-    if ok.get("major").and_then(Value::as_u64) != Some(1) {
+    if ok.get("major").and_then(Value::as_u64) != Some(0) {
         return Err(format!("unexpected loopback reply: {ok}"));
     }
     let disc = conn.expect_closed(Duration::from_secs(2), Some("broker_shutdown"))?;
@@ -519,8 +545,8 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Valid Consumer frames
     let valid_consumer = [
-        json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "org.ex.x@1"] }),
-        json!({ "id": 1, "ok": { "major": 1, "minor": 0, "features": ["context"] } }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "org.ex.x@1"] }),
+        json!({ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["context"] } }),
         json!({ "id": 2, "op": "start", "context": { "field_kind": "chat", "selected": "", "vocabulary": ["Foo"] } }),
         json!({ "id": 2, "ok": { "session": "s-1", "provider": "ASR", "features": ["context"], "status": { "phase": "capturing", "state": "ok", "stalled": false }, "latest_transcript": null } }),
         json!({ "id": 3, "op": "query_active" }),
@@ -542,7 +568,9 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Invalid Consumer frames
     let invalid_consumer = [
+        json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "application": { "id": "a", "name": "A" } }),
         json!({ "id": 1, "op": "hello", "major": 2, "minor": 0, "application": { "id": "a", "name": "A" } }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "a", "name": "A" }, "features": null }),
         json!({ "id": 1, "op": "query_active", "ok": {} }),
         json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "" } }),
         json!({ "event": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok" } }),
@@ -555,7 +583,7 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Valid Provider frames
     let valid_provider = [
-        json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "name": "Local ASR", "features": ["visualization", "live_transcript", "end_intent", "context"] }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "features": ["visualization", "live_transcript", "end_intent", "context"] }),
         json!({ "id": 2, "op": "begin" }),
         json!({ "id": 2, "ok": { "session": "s-1" } }),
         json!({ "id": 3, "op": "status", "session": "s-1", "status": { "phase": "processing", "state": "retrying", "code": "offline", "retry_after_ms": 2000 } }),
@@ -575,6 +603,10 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Invalid Provider frames
     let invalid_provider = [
+        // Unsupported major=1
+        json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "name": "Local ASR" }),
+        // Explicit features: null forbidden
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "features": null }),
         // ProviderStatus forbids `stalled`
         json!({ "id": 3, "op": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok", "stalled": false } }),
         // captured=false forbids non-empty features
@@ -590,14 +622,20 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Endpoint schema
     schemas.validate_endpoint(&json!({
-        "major": 1,
-        "minor": 0,
+        "major": 0,
+        "minor": 1,
         "transport": "unix",
         "consumer": "/run/user/1000/dictation-api/consumer.sock",
         "provider": "/run/user/1000/dictation-api/provider.sock"
     }))?;
     if schemas
-        .validate_endpoint(&json!({ "major": 1, "minor": 0, "transport": "unix", "consumer": "relative.sock" }))
+        .validate_endpoint(&json!({ "major": 1, "minor": 0, "transport": "unix", "consumer": "/run/user/1000/dictation-api/consumer.sock" }))
+        .is_ok()
+    {
+        return Err("Endpoint schema accepted major=1".into());
+    }
+    if schemas
+        .validate_endpoint(&json!({ "major": 0, "minor": 1, "transport": "unix", "consumer": "relative.sock" }))
         .is_ok()
     {
         return Err("Endpoint schema accepted relative unix path".into());

@@ -33,18 +33,18 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s04_hello_retry_on_invalid_arg_and_duplicate_invalid_state",
             section: "§4.1",
-            title: "Keep connection open after invalid_argument on hello; reject duplicate hello with invalid_state",
-            rfc_ref: "RFC §4.1: invalid_argument on hello keeps connection open; duplicate hello fails with invalid_state.",
+            title: "Keep connection open after invalid_argument on hello (incl. bad/missing major & features:null); duplicate hello returns invalid_state before inspecting payload",
+            rfc_ref: "RFC §4.1, §6.1 & §7.1: missing/non-UInt32 major or features:null returns invalid_argument keeping connection open; duplicate hello fails invalid_state before inspecting major/payload.",
             req: TestRequirements::both(),
             run: test_hello_retry_and_duplicate,
         },
         TestCase {
-            id: "s04_hello_major_not_one_unsupported_version_and_close",
+            id: "s04_hello_major_not_zero_unsupported_version_and_close",
             section: "§4.1",
-            title: "Inspect hello.major before 1.0 schema; reply unsupported_version and close if major != 1",
-            rfc_ref: "RFC §4.1: Broker MUST inspect hello.major before 1.0 schema; if major != 1 reply unsupported_version and close.",
+            title: "Inspect hello.major before 0.1 schema; reply unsupported_version and close if major != 0",
+            rfc_ref: "RFC §4.1: Broker MUST inspect initial hello.major before 0.1 schema; if UInt32 major != 0 reply unsupported_version and close.",
             req: TestRequirements::both(),
-            run: test_hello_major_not_one,
+            run: test_hello_major_not_zero,
         },
         TestCase {
             id: "s04_hello_minor_negotiation",
@@ -125,42 +125,83 @@ fn test_hello_timeout(env: &mut TestEnv) -> TestOutcome {
 }
 
 fn test_hello_retry_and_duplicate(env: &mut TestEnv) -> TestOutcome {
+    // Consumer: invalid initial hellos (missing fields, missing/non-UInt32 major, features:null)
+    // MUST return invalid_argument and leave the connection open until HELLO_TIMEOUT.
     let mut c = try_fail!(env.connect_consumer());
-    try_fail!(c.call_err(
-        json!({ "op": "hello", "major": 1, "minor": 0 }),
-        "invalid_argument",
-        SHORT_TIMEOUT,
-    ));
+    let bad_consumer_hellos = [
+        json!({ "op": "hello", "major": 0, "minor": 1 }),
+        json!({ "op": "hello", "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": null, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": "0", "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": -1, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": 0.5, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": 4294967296_u64, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": true, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" } }),
+        json!({ "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.test.retry", "name": "Retry" }, "features": null }),
+    ];
+    for (i, cmd) in bad_consumer_hellos.iter().enumerate() {
+        try_fail!(c
+            .call_err(cmd.clone(), "invalid_argument", SHORT_TIMEOUT)
+            .map_err(|e| format!("Consumer bad hello #{i} should return invalid_argument and stay open: {e}")));
+    }
     try_fail!(consumer_hello(&mut c, "org.test.retry", "Retry", &[]));
-    try_fail!(c.call_err(
+
+    // Duplicate hello after success MUST return invalid_state BEFORE inspecting major/payload
+    // and keep the connection open (§4.1).
+    let dup_consumer_hellos = [
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.retry", "name": "Retry" }
         }),
-        "invalid_state",
-        SHORT_TIMEOUT,
-    ));
+        json!({ "op": "hello", "major": 1, "minor": 0 }),
+        json!({ "op": "hello", "major": 2, "minor": 0 }),
+        json!({ "op": "hello" }),
+    ];
+    for (i, cmd) in dup_consumer_hellos.iter().enumerate() {
+        try_fail!(c
+            .call_err(cmd.clone(), "invalid_state", SHORT_TIMEOUT)
+            .map_err(|e| format!("Consumer duplicate hello #{i} should return invalid_state: {e}")));
+    }
     // Connection stays open after invalid_state
     try_fail!(c.call_err(json!({ "op": "nonexistent" }), "unsupported_operation", SHORT_TIMEOUT));
 
+    // Provider: same invalid initial hellos + duplicate hello checks
     let mut p = try_fail!(env.connect_provider());
-    try_fail!(p.call_err(
-        json!({ "op": "hello", "major": 1, "minor": 0 }),
-        "invalid_argument",
-        SHORT_TIMEOUT,
-    ));
+    let bad_provider_hellos = [
+        json!({ "op": "hello", "major": 0, "minor": 1 }),
+        json!({ "op": "hello", "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": null, "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": "0", "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": -1, "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": 0.5, "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": 4294967296_u64, "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": 0, "minor": 1, "name": "Retry Provider", "features": null }),
+    ];
+    for (i, cmd) in bad_provider_hellos.iter().enumerate() {
+        try_fail!(p
+            .call_err(cmd.clone(), "invalid_argument", SHORT_TIMEOUT)
+            .map_err(|e| format!("Provider bad hello #{i} should return invalid_argument and stay open: {e}")));
+    }
     try_fail!(provider_hello(&mut p, "Retry Provider", &[]));
-    try_fail!(p.call_err(
-        json!({ "op": "hello", "major": 1, "minor": 0, "name": "Retry Provider" }),
-        "invalid_state",
-        SHORT_TIMEOUT,
-    ));
+
+    let dup_provider_hellos = [
+        json!({ "op": "hello", "major": 0, "minor": 1, "name": "Retry Provider" }),
+        json!({ "op": "hello", "major": 1, "minor": 0 }),
+        json!({ "op": "hello", "major": 2, "minor": 0 }),
+        json!({ "op": "hello" }),
+    ];
+    for (i, cmd) in dup_provider_hellos.iter().enumerate() {
+        try_fail!(p
+            .call_err(cmd.clone(), "invalid_state", SHORT_TIMEOUT)
+            .map_err(|e| format!("Provider duplicate hello #{i} should return invalid_state: {e}")));
+    }
+    try_fail!(p.call_err(json!({ "op": "nonexistent" }), "unsupported_operation", SHORT_TIMEOUT));
     TestOutcome::Pass
 }
 
-fn test_hello_major_not_one(env: &mut TestEnv) -> TestOutcome {
-    // Deliberately omit 1.0 `application` / `name` to prove Broker inspects `major` BEFORE 1.0 schema (§4.1)!
-    for major in [0u64, 2u64, 99u64] {
+fn test_hello_major_not_zero(env: &mut TestEnv) -> TestOutcome {
+    // Deliberately omit 0.1 `application` / `name` to prove Broker inspects `major` BEFORE 0.1 schema (§4.1)!
+    for major in [1u64, 2u64, 99u64] {
         let mut c = try_fail!(env.connect_consumer());
         try_fail!(c.call_err(
             json!({ "op": "hello", "major": major, "minor": 0 }),
@@ -179,40 +220,92 @@ fn test_hello_major_not_one(env: &mut TestEnv) -> TestOutcome {
         try_fail!(p.expect_closed(SHORT_TIMEOUT, None)
             .map_err(|e| format!("Provider hello(major={major}) did not close connection: {e}")));
     }
+
+    // Also test major=1 with complete 0.1 fields -> unsupported_version + close.
+    let mut c_full = try_fail!(env.connect_consumer());
+    try_fail!(c_full.call_err(
+        json!({
+            "op": "hello", "major": 1, "minor": 0,
+            "application": { "id": "org.test.v1", "name": "V1" }
+        }),
+        "unsupported_version",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(c_full.expect_closed(SHORT_TIMEOUT, None));
+
+    let mut p_full = try_fail!(env.connect_provider());
+    try_fail!(p_full.call_err(
+        json!({ "op": "hello", "major": 1, "minor": 0, "name": "V1 Provider" }),
+        "unsupported_version",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p_full.expect_closed(SHORT_TIMEOUT, None));
     TestOutcome::Pass
 }
 
 fn test_hello_minor_negotiation(env: &mut TestEnv) -> TestOutcome {
+    // peer_minor = 0 -> effective_minor = 0
     let mut c0 = try_fail!(env.connect_consumer());
     let (ok0, _) = try_fail!(c0.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 0,
             "application": { "id": "org.test.minor", "name": "Minor0" }
         }),
         SHORT_TIMEOUT,
     ));
     check!(
-        ok0.get("minor").and_then(Value::as_u64) == Some(0),
-        "peer_minor=0 must negotiate effective_minor=0, got {ok0}"
+        ok0.get("major").and_then(Value::as_u64) == Some(0)
+            && ok0.get("minor").and_then(Value::as_u64) == Some(0),
+        "peer_minor=0 must negotiate major=0, effective_minor=0, got {ok0}"
     );
 
-    let mut c999 = try_fail!(env.connect_consumer());
-    let (ok999, _) = try_fail!(c999.call_ok(
+    // peer_minor = 1 -> effective_minor <= 1 (and == min(broker_minor, 1))
+    let mut c1 = try_fail!(env.connect_consumer());
+    let (ok1, _) = try_fail!(c1.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 999,
-            "application": { "id": "org.test.minor", "name": "Minor999" }
+            "op": "hello", "major": 0, "minor": 1,
+            "application": { "id": "org.test.minor", "name": "Minor1" }
         }),
         SHORT_TIMEOUT,
     ));
-    let eff = try_fail!(ok999
+    let eff1 = try_fail!(ok1
         .get("minor")
         .and_then(Value::as_u64)
         .ok_or("HelloReply missing minor"));
-    check!(eff <= 999, "effective_minor {eff} > peer_minor 999");
+    check!(
+        ok1.get("major").and_then(Value::as_u64) == Some(0) && eff1 <= 1,
+        "peer_minor=1 must negotiate major=0, effective_minor <= 1, got {ok1}"
+    );
+
+    // peer_minor = 99 -> effective_minor = broker_minor (>= 1 and <= 99, matching endpoint.json.minor)
+    let mut c99 = try_fail!(env.connect_consumer());
+    let (ok99, _) = try_fail!(c99.call_ok(
+        json!({
+            "op": "hello", "major": 0, "minor": 99,
+            "application": { "id": "org.test.minor", "name": "Minor99" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let eff99 = try_fail!(ok99
+        .get("minor")
+        .and_then(Value::as_u64)
+        .ok_or("HelloReply missing minor"));
+    check!(
+        ok99.get("major").and_then(Value::as_u64) == Some(0) && (1..=99).contains(&eff99),
+        "peer_minor=99 must negotiate major=0, effective_minor in 1..=99, got {ok99}"
+    );
+    check!(
+        eff1 == eff99.min(1),
+        "peer_minor=1 effective_minor ({eff1}) != min(broker_minor={eff99}, 1)"
+    );
     if let Some(ep_minor) = env.ep.broker_minor {
         check!(
-            eff == ep_minor as u64,
-            "effective_minor {eff} != endpoint.json broker_minor {ep_minor}"
+            eff99 == (ep_minor as u64).min(99),
+            "effective_minor {eff99} != min(endpoint.json broker_minor {ep_minor}, 99)"
+        );
+        check!(
+            eff1 == (ep_minor as u64).min(1),
+            "peer_minor=1 effective_minor {eff1} != min(endpoint.json broker_minor {ep_minor}, 1)"
         );
     }
     TestOutcome::Pass
@@ -225,7 +318,7 @@ fn test_ignore_unknown_properties(env: &mut TestEnv) -> TestOutcome {
 
     let (cok, _) = try_fail!(c.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0, "x_future_hello": true,
+            "op": "hello", "major": 0, "minor": 1, "x_future_hello": true,
             "application": { "id": "org.test.unk", "name": "Unk", "x_future_app": [1, 2] },
             "features": ["visualization", "live_transcript", "context"]
         }),
@@ -233,7 +326,7 @@ fn test_ignore_unknown_properties(env: &mut TestEnv) -> TestOutcome {
     ));
     let (pok, _) = try_fail!(p.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0, "name": "Unk Provider",
+            "op": "hello", "major": 0, "minor": 1, "name": "Unk Provider",
             "x_future_provider": "ignored",
             "features": ["visualization", "live_transcript", "context"]
         }),
@@ -422,7 +515,7 @@ fn test_features_negotiation_and_unknown_ext(env: &mut TestEnv) -> TestOutcome {
     let mut c1 = try_fail!(env.connect_consumer());
     let (ok1, _) = try_fail!(c1.call_ok(
         json!({
-            "op": "hello", "major": 1, "minor": 0,
+            "op": "hello", "major": 0, "minor": 1,
             "application": { "id": "org.test.feat", "name": "Feat" }
         }),
         SHORT_TIMEOUT,

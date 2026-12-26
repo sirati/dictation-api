@@ -1,4 +1,4 @@
-//! CLI entry point for the DDP 1.0 black-box conformance runner (`ddp-conformance`).
+//! CLI entry point for the DDP 0.1 black-box conformance runner (`ddp-conformance`).
 
 use std::env;
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use ddp_conformance::tests::all_tests;
 fn print_usage() {
     println!(
         "\
-ddp-conformance — Black-box conformance suite for Desktop Dictation Protocol (DDP) 1.0
+ddp-conformance — Black-box conformance suite for Desktop Dictation Protocol (DDP) 0.1
 
 USAGE:
   ddp-conformance [OPTIONS]

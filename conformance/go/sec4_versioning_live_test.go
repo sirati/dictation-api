@@ -31,7 +31,8 @@ func TestLive_Sec4_PreHello_NotAuthorized_And_Recovery(t *testing.T) {
 }
 
 // TestLive_Sec4_DuplicateHello_InvalidState verifies RFC-DRAFT §4.1:
-// a second hello after handshake succeeds fails with invalid_state and keeps the connection open.
+// a second hello after handshake succeeds fails with invalid_state BEFORE inspecting
+// its payload (including unsupported major) and keeps the connection open.
 func TestLive_Sec4_DuplicateHello_InvalidState(t *testing.T) {
 	cfg := requireLiveBroker(t)
 	consSock, provSock := requireBothSocks(t, cfg)
@@ -40,9 +41,14 @@ func TestLive_Sec4_DuplicateHello_InvalidState(t *testing.T) {
 		c := dialDirect(t, consSock)
 		helloConsumer(t, c, "org.conformance.duphello", "DupHello", nil)
 		mustCallError(t, c, "hello", map[string]any{
-			"major": 1, "minor": 0,
+			"major": 0, "minor": 1,
 			"application": map[string]any{"id": "org.conformance.duphello", "name": "DupHello"},
 		}, "invalid_state")
+		// Even with unsupported major or missing payload, duplicate hello MUST fail invalid_state
+		// before inspecting major and keep the connection open (§4.1).
+		mustCallError(t, c, "hello", map[string]any{"major": 1, "minor": 0}, "invalid_state")
+		mustCallError(t, c, "hello", map[string]any{"major": 2, "minor": 0}, "invalid_state")
+		mustCallError(t, c, "hello", map[string]any{}, "invalid_state")
 		// Connection stays open.
 		mustCallError(t, c, "org.conformance.ping", nil, "unsupported_operation")
 	})
@@ -51,8 +57,11 @@ func TestLive_Sec4_DuplicateHello_InvalidState(t *testing.T) {
 		p := dialDirect(t, provSock)
 		helloProvider(t, p, "DupHello Prov", nil)
 		mustCallError(t, p, "hello", map[string]any{
-			"major": 1, "minor": 0, "name": "DupHello Prov",
+			"major": 0, "minor": 1, "name": "DupHello Prov",
 		}, "invalid_state")
+		mustCallError(t, p, "hello", map[string]any{"major": 1, "minor": 0}, "invalid_state")
+		mustCallError(t, p, "hello", map[string]any{"major": 2, "minor": 0}, "invalid_state")
+		mustCallError(t, p, "hello", map[string]any{}, "invalid_state")
 		mustCallError(t, p, "org.conformance.ping", nil, "unsupported_operation")
 	})
 }
@@ -77,7 +86,7 @@ func TestLive_Sec4_HelloTimeout_ClosesConnection(t *testing.T) {
 
 	t.Run("invalid_argument_retry_still_subject_to_hello_timeout", func(t *testing.T) {
 		p := dialDirect(t, provSock)
-		mustCallError(t, p, "hello", map[string]any{"major": 1, "minor": 0, "name": ""}, "invalid_argument")
+		mustCallError(t, p, "hello", map[string]any{"major": 0, "minor": 1, "name": ""}, "invalid_argument")
 		if _, err := p.WaitClosed(HelloTimeout + 3*time.Second); err != nil {
 			t.Fatalf("Provider after invalid hello not closed when HELLO_TIMEOUT elapsed: %v", err)
 		}
@@ -85,51 +94,100 @@ func TestLive_Sec4_HelloTimeout_ClosesConnection(t *testing.T) {
 }
 
 // TestLive_Sec4_UnsupportedVersion_BeforeSchemaCheck verifies RFC-DRAFT §4.1:
-// the Broker MUST inspect hello.major BEFORE applying the 1.0 schema; major != 1
-// replies unsupported_version (even if 1.0 fields like application/name are absent)
-// and closes the connection.
+// before applying the 0.1 schema to an initial hello, the Broker MUST inspect hello.major:
+// - missing or non-UInt32 major replies invalid_argument and keeps the connection open for retry;
+// - UInt32 major != 0 replies unsupported_version (even if 0.1 fields are absent) and closes.
 func TestLive_Sec4_UnsupportedVersion_BeforeSchemaCheck(t *testing.T) {
 	cfg := requireLiveBroker(t)
 	consSock, provSock := requireBothSocks(t, cfg)
 
-	t.Run("consumer_major_2_without_v1_fields", func(t *testing.T) {
+	t.Run("consumer_major_1_without_0_1_fields", func(t *testing.T) {
 		c := dialDirect(t, consSock)
-		// Deliberately omit `application` (a v2 hello might not have v1 fields).
-		mustCallError(t, c, "hello", map[string]any{"major": 2, "minor": 0}, "unsupported_version")
+		mustCallError(t, c, "hello", map[string]any{"major": 1, "minor": 0}, "unsupported_version")
 		if _, err := c.WaitClosed(2 * time.Second); err != nil {
-			t.Fatalf("Broker did not close connection after unsupported_version: %v", err)
+			t.Fatalf("Broker did not close connection after major=1 unsupported_version: %v", err)
 		}
 	})
 
-	t.Run("consumer_major_0", func(t *testing.T) {
+	t.Run("consumer_major_1_with_0_1_fields", func(t *testing.T) {
 		c := dialDirect(t, consSock)
 		mustCallError(t, c, "hello", map[string]any{
-			"major": 0, "minor": 0,
+			"major": 1, "minor": 0,
 			"application": map[string]any{"id": "org.x.a", "name": "A"},
 		}, "unsupported_version")
 		if _, err := c.WaitClosed(2 * time.Second); err != nil {
-			t.Fatalf("Broker did not close connection after major=0 unsupported_version: %v", err)
+			t.Fatalf("Broker did not close connection after major=1 unsupported_version: %v", err)
 		}
 	})
 
-	t.Run("provider_major_2_without_v1_name", func(t *testing.T) {
+	t.Run("consumer_major_2_without_0_1_fields", func(t *testing.T) {
+		c := dialDirect(t, consSock)
+		mustCallError(t, c, "hello", map[string]any{"major": 2, "minor": 0}, "unsupported_version")
+		if _, err := c.WaitClosed(2 * time.Second); err != nil {
+			t.Fatalf("Broker did not close connection after major=2 unsupported_version: %v", err)
+		}
+	})
+
+	t.Run("provider_major_1_without_0_1_name", func(t *testing.T) {
+		p := dialDirect(t, provSock)
+		mustCallError(t, p, "hello", map[string]any{"major": 1, "minor": 0}, "unsupported_version")
+		if _, err := p.WaitClosed(2 * time.Second); err != nil {
+			t.Fatalf("Broker did not close provider connection after major=1 unsupported_version: %v", err)
+		}
+	})
+
+	t.Run("provider_major_2_without_0_1_name", func(t *testing.T) {
 		p := dialDirect(t, provSock)
 		mustCallError(t, p, "hello", map[string]any{"major": 2, "minor": 5}, "unsupported_version")
 		if _, err := p.WaitClosed(2 * time.Second); err != nil {
-			t.Fatalf("Broker did not close provider connection after unsupported_version: %v", err)
+			t.Fatalf("Broker did not close provider connection after major=2 unsupported_version: %v", err)
 		}
+	})
+
+	t.Run("consumer_missing_or_non_uint32_major_invalid_argument_and_retry", func(t *testing.T) {
+		c := dialDirect(t, consSock)
+		badMajors := []map[string]any{
+			{"minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": nil, "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": "0", "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": -1, "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": 0.5, "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": uint64(4294967296), "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+			{"major": true, "minor": 1, "application": map[string]any{"id": "org.x.a", "name": "A"}},
+		}
+		for _, fields := range badMajors {
+			mustCallError(t, c, "hello", fields, "invalid_argument")
+		}
+		// Connection MUST remain open so a valid 0.1 hello succeeds.
+		helloConsumer(t, c, "org.conformance.retry", "Retry App", nil)
+	})
+
+	t.Run("provider_missing_or_non_uint32_major_invalid_argument_and_retry", func(t *testing.T) {
+		p := dialDirect(t, provSock)
+		badMajors := []map[string]any{
+			{"minor": 1, "name": "Retry Prov"},
+			{"major": nil, "minor": 1, "name": "Retry Prov"},
+			{"major": "0", "minor": 1, "name": "Retry Prov"},
+			{"major": -1, "minor": 1, "name": "Retry Prov"},
+			{"major": 0.5, "minor": 1, "name": "Retry Prov"},
+			{"major": uint64(4294967296), "minor": 1, "name": "Retry Prov"},
+		}
+		for _, fields := range badMajors {
+			mustCallError(t, p, "hello", fields, "invalid_argument")
+		}
+		helloProvider(t, p, "Retry Prov", nil)
 	})
 }
 
 // TestLive_Sec4_MinorVersionNegotiation verifies RFC-DRAFT §4.1:
-// effective_minor = min(broker_minor, peer_minor).
+// effective_minor = min(broker_minor, peer_minor) within major == 0.
 func TestLive_Sec4_MinorVersionNegotiation(t *testing.T) {
 	cfg := requireLiveBroker(t)
 	consSock := requireConsumerSock(t, cfg)
 
 	c0 := dialDirect(t, consSock)
 	ok0, _ := mustCallOK(t, c0, "hello", map[string]any{
-		"major": 1, "minor": 0,
+		"major": 0, "minor": 0,
 		"application": map[string]any{"id": "org.conformance.m0", "name": "M0"},
 	})
 	minor0, _, err := ValidateHelloReply(ok0)
@@ -140,17 +198,41 @@ func TestLive_Sec4_MinorVersionNegotiation(t *testing.T) {
 		t.Fatalf("peer minor=0 MUST negotiate effective_minor=0, got %d", minor0)
 	}
 
+	c1 := dialDirect(t, consSock)
+	ok1, _ := mustCallOK(t, c1, "hello", map[string]any{
+		"major": 0, "minor": 1,
+		"application": map[string]any{"id": "org.conformance.m1", "name": "M1"},
+	})
+	minor1, _, err := ValidateHelloReply(ok1)
+	if err != nil {
+		t.Fatalf("invalid HelloReply: %v", err)
+	}
+	if minor1 > 1 {
+		t.Fatalf("peer minor=1 MUST negotiate effective_minor <= 1, got %d", minor1)
+	}
+
 	c99 := dialDirect(t, consSock)
 	ok99, _ := mustCallOK(t, c99, "hello", map[string]any{
-		"major": 1, "minor": 99,
+		"major": 0, "minor": 99,
 		"application": map[string]any{"id": "org.conformance.m99", "name": "M99"},
 	})
 	minor99, _, err := ValidateHelloReply(ok99)
 	if err != nil {
 		t.Fatalf("invalid HelloReply: %v", err)
 	}
-	if minor99 > 99 {
-		t.Fatalf("effective_minor %d exceeded peer minor 99", minor99)
+	if minor99 < 1 || minor99 > 99 {
+		t.Fatalf("peer minor=99 MUST negotiate effective_minor in 1..=99, got %d", minor99)
+	}
+	if want1 := min(minor99, uint32(1)); minor1 != want1 {
+		t.Fatalf("peer minor=1 effective_minor=%d, want min(broker_minor=%d, 1)=%d", minor1, minor99, want1)
+	}
+	if cfg.HasBrokerMinor {
+		if want99 := min(cfg.BrokerMinor, uint32(99)); minor99 != want99 {
+			t.Fatalf("peer minor=99 effective_minor=%d != min(endpoint.json minor=%d, 99)=%d", minor99, cfg.BrokerMinor, want99)
+		}
+		if want1 := min(cfg.BrokerMinor, uint32(1)); minor1 != want1 {
+			t.Fatalf("peer minor=1 effective_minor=%d != min(endpoint.json minor=%d, 1)=%d", minor1, cfg.BrokerMinor, want1)
+		}
 	}
 }
 
@@ -169,7 +251,7 @@ func TestLive_Sec4_ForwardCompat_UnknownProps_OpenEnums_UnknownOp(t *testing.T) 
 
 	// Rule 1: unknown properties on Provider and Consumer hello & nested ApplicationInfo.
 	okP, _ := mustCallOK(t, prov, "hello", map[string]any{
-		"major": 1, "minor": 0, "name": "FC Provider",
+		"major": 0, "minor": 1, "name": "FC Provider",
 		"features":      allCoreFeatures(),
 		"future_prop_1": map[string]any{"nested": true},
 	})
@@ -179,7 +261,7 @@ func TestLive_Sec4_ForwardCompat_UnknownProps_OpenEnums_UnknownOp(t *testing.T) 
 	}
 
 	okC, _ := mustCallOK(t, cons, "hello", map[string]any{
-		"major": 1, "minor": 0,
+		"major": 0, "minor": 1,
 		"application": map[string]any{
 			"id":            "org.conformance.fc",
 			"name":          "FC App",

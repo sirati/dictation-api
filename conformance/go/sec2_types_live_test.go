@@ -51,8 +51,8 @@ func TestLive_Sec2_ConsumerHello_IconPNG_Valid(t *testing.T) {
 				app["icon_png"] = tc.iconVal
 			}
 			okObj, _ := mustCallOK(t, c, "hello", map[string]any{
-				"major":       1,
-				"minor":       0,
+				"major":       0,
+				"minor":       1,
 				"application": app,
 			})
 			if _, _, err := ValidateHelloReply(okObj); err != nil {
@@ -121,8 +121,8 @@ func TestLive_Sec2_ConsumerHello_IconPNG_Invalid(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			c := dialDirect(t, sock)
 			mustCallError(t, c, "hello", map[string]any{
-				"major": 1,
-				"minor": 0,
+				"major": 0,
+				"minor": 1,
 				"application": map[string]any{
 					"id":       "org.conformance.badicon",
 					"name":     "Bad Icon",
@@ -154,11 +154,11 @@ func TestLive_Sec2_UTF8OctetBounds_Identifiers(t *testing.T) {
 	t.Run("consumer_260_octets_65_runes_rejected", func(t *testing.T) {
 		c := dialDirect(t, consSock)
 		mustCallError(t, c, "hello", map[string]any{
-			"major": 1, "minor": 0,
+			"major": 0, "minor": 1,
 			"application": map[string]any{"id": invalid260, "name": "ok"},
 		}, "invalid_argument")
 		mustCallError(t, c, "hello", map[string]any{
-			"major": 1, "minor": 0,
+			"major": 0, "minor": 1,
 			"application": map[string]any{"id": "ok", "name": invalid260},
 		}, "invalid_argument")
 	})
@@ -167,7 +167,7 @@ func TestLive_Sec2_UTF8OctetBounds_Identifiers(t *testing.T) {
 		c := dialDirect(t, consSock)
 		for _, bad := range []string{"", "a\x00b", "a\tb", "a\nb", "a\rb", "a\x1bb", "a\x7fb"} {
 			mustCallError(t, c, "hello", map[string]any{
-				"major": 1, "minor": 0,
+				"major": 0, "minor": 1,
 				"application": map[string]any{"id": bad, "name": "ok"},
 			}, "invalid_argument")
 		}
@@ -180,7 +180,7 @@ func TestLive_Sec2_UTF8OctetBounds_Identifiers(t *testing.T) {
 		pBad := dialDirect(t, provSock)
 		for _, bad := range []string{"", invalid260, "prov\x00", "prov\n", "prov\x7f"} {
 			mustCallError(t, pBad, "hello", map[string]any{
-				"major": 1, "minor": 0, "name": bad,
+				"major": 0, "minor": 1, "name": bad,
 			}, "invalid_argument")
 		}
 	})
@@ -243,10 +243,24 @@ func TestLive_Sec2_FeatureList_Validation(t *testing.T) {
 		t.Run("invalid/"+tc.name, func(t *testing.T) {
 			c := dialDirect(t, sock)
 			mustCallError(t, c, "hello", map[string]any{
-				"major": 1, "minor": 0,
+				"major": 0, "minor": 1,
 				"application": map[string]any{"id": "org.conformance.badfeat", "name": "BadFeat"},
 				"features":    tc.feats,
 			}, "invalid_argument")
+			// Connection stays open for a valid retry (§4.1).
+			helloConsumer(t, c, "org.conformance.badfeat", "Recovered", nil)
+		})
+	}
+
+	if cfg.ProviderSock != "" {
+		t.Run("invalid/provider_null_features", func(t *testing.T) {
+			p := dialDirect(t, cfg.ProviderSock)
+			mustCallError(t, p, "hello", map[string]any{
+				"major": 0, "minor": 1,
+				"name":     "BadFeat Prov",
+				"features": nil,
+			}, "invalid_argument")
+			helloProvider(t, p, "Recovered Prov", nil)
 		})
 	}
 }

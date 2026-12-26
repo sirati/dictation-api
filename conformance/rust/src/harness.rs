@@ -340,15 +340,15 @@ pub fn consumer_hello(
     let (ok, _) = conn.call_ok(
         json!({
             "op": "hello",
-            "major": 1,
-            "minor": 0,
+            "major": 0,
+            "minor": 1,
             "application": { "id": app_id, "name": app_name },
             "features": features,
         }),
         SHORT_TIMEOUT,
     )?;
-    if ok.get("major").and_then(Value::as_u64) != Some(1) {
-        return Err(format!("HelloReply major != 1: {ok}"));
+    if ok.get("major").and_then(Value::as_u64) != Some(0) {
+        return Err(format!("HelloReply major != 0: {ok}"));
     }
     let feats = validate_feature_list(ok.get("features").ok_or("HelloReply missing features")?)?;
     Ok(feats)
@@ -362,15 +362,15 @@ pub fn provider_hello(
     let (ok, _) = conn.call_ok(
         json!({
             "op": "hello",
-            "major": 1,
-            "minor": 0,
+            "major": 0,
+            "minor": 1,
             "name": name,
             "features": features,
         }),
         SHORT_TIMEOUT,
     )?;
-    if ok.get("major").and_then(Value::as_u64) != Some(1) {
-        return Err(format!("HelloReply major != 1: {ok}"));
+    if ok.get("major").and_then(Value::as_u64) != Some(0) {
+        return Err(format!("HelloReply major != 0: {ok}"));
     }
     let feats = validate_feature_list(ok.get("features").ok_or("HelloReply missing features")?)?;
     Ok(feats)

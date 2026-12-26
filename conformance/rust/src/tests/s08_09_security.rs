@@ -9,8 +9,7 @@ use crate::harness::{
     consumer_hello, has_feature, provider_hello, start_captured_session, TestCase, TestEnv,
     TestOutcome, TestRequirements, SHORT_TIMEOUT,
 };
-use crate::validate::{is_absent_or_null, validate_target_binding};
-use crate::wire::ReadEvent;
+use crate::validate::{is_absent_or_null, validate_target_binding, MAX_JSON_DEPTH};
 use crate::{check, try_fail, try_outcome};
 
 pub fn tests() -> Vec<TestCase> {
@@ -26,8 +25,8 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s09_deep_json_nesting_and_broker_resilience",
             section: "§9.4",
-            title: "Reject deeply nested JSON cleanly and remain healthy for subsequent clean peers",
-            rfc_ref: "RFC §9.4: Brokers MUST bound JSON nesting depth and survive malformed/hostile peers.",
+            title: "Enforce MAX_JSON_DEPTH (32 nested containers) and remain healthy for subsequent clean peers",
+            rfc_ref: "RFC §8.3 & §9.4: Brokers MUST enforce MAX_JSON_DEPTH (32 nested JSON containers) and survive malformed/hostile peers.",
             req: TestRequirements::both(),
             run: test_deep_nesting_and_resilience,
         },
@@ -95,39 +94,57 @@ fn test_api_error_leaves_state_intact(env: &mut TestEnv) -> TestOutcome {
 }
 
 fn test_deep_nesting_and_resilience(env: &mut TestEnv) -> TestOutcome {
-    // 1) Deeply nested JSON (depth 512) -> must close or return invalid_argument cleanly
-    let depth = 512;
-    let mut nested = String::with_capacity(depth * 7 + 64);
-    nested.push_str("{\"id\":1,\"op\":\"hello\",\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"A\"},\"x\":");
-    for _ in 0..depth {
-        nested.push_str("{\"a\":");
-    }
-    nested.push('1');
-    for _ in 0..depth {
-        nested.push('}');
-    }
-    nested.push_str("}\n");
-
-    let mut hostile = try_fail!(env.connect_consumer());
-    let _ = hostile.write_raw(nested.as_bytes());
-    match try_fail!(hostile.read_frame(SHORT_TIMEOUT)) {
-        ReadEvent::Eof => {}
-        ReadEvent::Frame(f) => {
-            let ok_reject = f.pointer("/error/code").and_then(Value::as_str)
-                == Some("invalid_argument")
-                || f.get("event").and_then(Value::as_str) == Some("disconnected");
-            check!(
-                ok_reject,
-                "deeply nested JSON (depth {depth}) should be rejected cleanly, got {f}"
-            );
+    let build_nested_hello = |inner_containers: usize, use_arrays: bool| -> String {
+        let mut s = String::with_capacity(inner_containers * 7 + 128);
+        s.push_str("{\"id\":1,\"op\":\"hello\",\"major\":0,\"minor\":1,\"application\":{\"id\":\"org.test.depth\",\"name\":\"Depth\"},\"x\":");
+        if use_arrays {
+            for _ in 0..inner_containers {
+                s.push('[');
+            }
+            s.push('1');
+            for _ in 0..inner_containers {
+                s.push(']');
+            }
+        } else {
+            for _ in 0..inner_containers {
+                s.push_str("{\"a\":");
+            }
+            s.push('1');
+            for _ in 0..inner_containers {
+                s.push('}');
+            }
         }
-        ReadEvent::Timeout => {
-            return TestOutcome::Fail("Broker hung on deeply nested JSON".into());
-        }
-    }
-    drop(hostile);
+        s.push_str("}\n");
+        s
+    };
 
-    // 2) Broker MUST still be completely healthy for clean Consumer and Provider
+    // 1) Exact MAX_JSON_DEPTH (32 containers = 1 top-level object + 31 nested objects/arrays) MUST succeed!
+    for (label, use_arrays) in [("objects", false), ("arrays", true)] {
+        let valid_32 = build_nested_hello(MAX_JSON_DEPTH - 1, use_arrays);
+        let mut c_ok = try_fail!(env.connect_consumer());
+        try_fail!(c_ok.write_raw(valid_32.as_bytes()));
+        let (rep, _) = try_fail!(c_ok.read_reply(1, SHORT_TIMEOUT));
+        check!(
+            rep.get("ok").is_some(),
+            "exact MAX_JSON_DEPTH ({MAX_JSON_DEPTH}) with {label} must be accepted, got {rep}"
+        );
+    }
+
+    // 2) MAX_JSON_DEPTH + 1 (33 containers = 1 top-level + 32 inner) and deep (512) MUST close connection!
+    for (label, inner, use_arrays) in [
+        ("33_objects", MAX_JSON_DEPTH, false),
+        ("33_arrays", MAX_JSON_DEPTH, true),
+        ("513_objects", 512, false),
+    ] {
+        let payload = build_nested_hello(inner, use_arrays);
+        let mut hostile = try_fail!(env.connect_consumer());
+        let _ = hostile.write_raw(payload.as_bytes());
+        try_fail!(hostile
+            .expect_closed(SHORT_TIMEOUT, Some("protocol_error"))
+            .map_err(|e| format!("over-depth JSON ({label}) did not close connection: {e}")));
+    }
+
+    // 3) Broker MUST still be completely healthy for clean Consumer and Provider
     let mut c = try_fail!(env.connect_consumer());
     let mut p = try_fail!(env.connect_provider());
     try_fail!(consumer_hello(&mut c, "org.test.clean", "Clean", &[]));

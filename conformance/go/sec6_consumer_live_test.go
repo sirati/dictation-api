@@ -204,8 +204,9 @@ func TestLive_Sec6_Offer_Accept_Decline_Siblings_And_Timeout(t *testing.T) {
 	if _, _, err := ValidateSessionSnapshot(snap); err != nil {
 		t.Fatalf("invalid SessionSnapshot on accept: %v", err)
 	}
-	// Duplicate accept by owner -> invalid_state (§6.2).
+	// Duplicate accept or decline by owner -> invalid_state (§6.2).
 	mustCallError(t, c1, "accept", map[string]any{"session": sess1}, "invalid_state")
+	mustCallError(t, c1, "decline", map[string]any{"session": sess1}, "invalid_state")
 
 	// Sibling c2 (if offered) MUST receive ended(offer_expired).
 	if c2GotOffer {
@@ -713,7 +714,46 @@ func TestLive_Sec6_EndIntent_DirectReply_AutoAccept_Reject_Timeout_Interrupt(t *
 		t.Skip("Broker declined end_intent feature")
 	}
 
-	// 1. Reject, concurrent-end rejection, focus shift, stalled=true, then accept.
+	// 1a. resolve_end(accepted: true) while NOT stalled replies { accepted: true } with NO separate status event (§6.4).
+	t.Run("accept_when_not_stalled_emits_no_status", func(t *testing.T) {
+		sessID, _, _ := startCapturedSession(t, cfg, prov, cons, app.PID, "app-end", nil)
+		endID, err := cons.SendCmd("end", map[string]any{"session": sessID})
+		if err != nil {
+			t.Fatalf("send end: %v", err)
+		}
+		req, _ := waitForEvent(t, prov, "end_requested", 3*time.Second)
+		rid, err := parsePositiveSafeInt(req.Obj["request_id"])
+		if err != nil {
+			t.Fatalf("invalid request_id: %v", err)
+		}
+
+		mustCallOK(t, prov, "resolve_end", map[string]any{
+			"session": sessID, "request_id": rid, "accepted": true,
+		})
+		reply, evs, err := cons.ReadReply(endID, 3*time.Second)
+		if err != nil {
+			t.Fatalf("read end reply: %v", err)
+		}
+		if len(evs) != 0 {
+			t.Fatalf("resolve_end(accepted:true) while not stalled must NOT emit status before reply, got %d events", len(evs))
+		}
+		if expectOK(t, reply)["accepted"] != true {
+			t.Fatalf("expected accepted:true, got %s", string(reply.Raw))
+		}
+		if err := cons.ExpectNoFrame(150 * time.Millisecond); err != nil {
+			t.Fatalf("resolve_end(accepted:true) while not stalled must NOT emit a separate status event: %v", err)
+		}
+		// Verify session moved to Processing: further end -> invalid_state, backward phase -> invalid_argument.
+		mustCallError(t, cons, "end", map[string]any{"session": sessID}, "invalid_state")
+		mustCallError(t, prov, "status", map[string]any{
+			"session": sessID,
+			"status":  map[string]any{"phase": "capturing", "state": "ok"},
+		}, "invalid_argument")
+		mustCallOK(t, prov, "cancel", map[string]any{"session": sessID})
+		_, _ = waitForEvent(t, cons, "ended", 3*time.Second)
+	})
+
+	// 1b. Reject, concurrent-end rejection, focus shift, stalled=true -> status(stalled:false) BEFORE accepted:true.
 	t.Run("reject_concurrent_stalled_and_accept", func(t *testing.T) {
 		sessID, _, _ := startCapturedSession(t, cfg, prov, cons, app.PID, "app-end", nil)
 		// Shift focus away: end MUST still work via target retention!
@@ -775,20 +815,45 @@ func TestLive_Sec6_EndIntent_DirectReply_AutoAccept_Reject_Timeout_Interrupt(t *
 		mustCallOK(t, prov, "resolve_end", map[string]any{
 			"session": sessID, "request_id": rid2, "accepted": true,
 		})
-		reply2, _, err := cons.ReadReply(end2ID, 3*time.Second)
+		// §5.4.3 & §6.4: because stalled cleared true -> false, status(stalled: false) MUST be
+		// enqueued BEFORE { "accepted": true }, with no second status event afterwards.
+		f1, err := cons.ReadFrame(3 * time.Second)
 		if err != nil {
-			t.Fatalf("read end 2 reply: %v", err)
+			t.Fatalf("read stall-clearing status frame before end reply: %v", err)
 		}
-		ok2 := expectOK(t, reply2)
-		if ok2["accepted"] != true {
-			t.Fatalf("expected accepted:true, got %v", ok2)
+		if f1.Kind != EnvelopeEvent || f1.Event != "status" {
+			t.Fatalf("expected status(stalled:false) BEFORE end reply when resolving stalled end, got: %s", string(f1.Raw))
+		}
+		st1Obj, ok := f1.Obj["status"].(map[string]any)
+		if !ok || ValidateSessionStatus(st1Obj) != nil || st1Obj["stalled"] != false {
+			t.Fatalf("expected valid SessionStatus with stalled=false before end reply, got: %s", string(f1.Raw))
+		}
+		f2, err := cons.ReadFrame(3 * time.Second)
+		if err != nil {
+			t.Fatalf("read end 2 reply after stall-clearing status: %v", err)
+		}
+		if f2.Kind != EnvelopeOK || f2.ID != end2ID || f2.OK["accepted"] != true {
+			t.Fatalf("expected end reply {accepted:true} immediately after status(stalled:false), got: %s", string(f2.Raw))
+		}
+		if err := cons.ExpectNoFrame(150 * time.Millisecond); err != nil {
+			t.Fatalf("unexpected extra event after resolve_end(accepted:true): %v", err)
 		}
 
-		// Session is now Processing: another `end` MUST fail invalid_state, visualization invalid_state.
+		// Session is now Processing: another `end` MUST fail invalid_state, visualization invalid_state,
+		// backward status.phase -> invalid_argument, and status.phase is "processing".
 		mustCallError(t, cons, "end", map[string]any{"session": sessID}, "invalid_state")
 		mustCallError(t, prov, "visualization", map[string]any{
 			"session": sessID, "frame": map[string]any{"level": 0.1},
 		}, "invalid_state")
+		mustCallError(t, prov, "status", map[string]any{
+			"session": sessID,
+			"status":  map[string]any{"phase": "capturing", "state": "ok"},
+		}, "invalid_argument")
+		stProc, _ := waitForEvent(t, cons, "status", 2500*time.Millisecond)
+		stProcObj := stProc.Obj["status"].(map[string]any)
+		if stProcObj["phase"] != "processing" || stProcObj["stalled"] != true {
+			t.Fatalf("expected status.phase='processing' after resolve_end(accepted:true), got %s", string(stProc.Raw))
+		}
 		mustCallOK(t, prov, "cancel", map[string]any{"session": sessID})
 		_, _ = waitForEvent(t, cons, "ended", 3*time.Second)
 	})
@@ -918,15 +983,17 @@ func TestLive_Sec6_Ack_Cancel_And_DeliveryTimeout(t *testing.T) {
 	cons := app.Dial(t)
 	helloConsumer(t, cons, "org.conformance.ack", "Ack App", allCoreFeatures())
 
-	// 1. ack invalid in Capturing; cancel with omitted code defaults to user_cancelled.
+	// 1. ack and decline invalid in Capturing (owned session); cancel with omitted code defaults to user_cancelled.
 	sess1, _, _ := startCapturedSession(t, cfg, prov, cons, app.PID, "app-ack", nil)
 	mustCallError(t, cons, "ack", map[string]any{"session": sess1, "applied": true}, "invalid_state")
+	mustCallError(t, cons, "decline", map[string]any{"session": sess1}, "invalid_state")
 	mustCallOK(t, cons, "cancel", map[string]any{"session": sess1})
 	ev1, _ := waitForEvent(t, prov, "ended", 3*time.Second)
 	if ev1.Obj["session"] != sess1 || ev1.Obj["code"] != "user_cancelled" {
 		t.Fatalf("expected default cancel code user_cancelled, got %s", string(ev1.Raw))
 	}
 	mustCallError(t, cons, "cancel", map[string]any{"session": sess1}, "unknown_session")
+	mustCallError(t, cons, "decline", map[string]any{"session": sess1}, "unknown_session")
 
 	// 2. cancel in Delivering -> invalid_state; ack(applied: false, message) -> finished(applied: false, message).
 	sess2, _, _ := startCapturedSession(t, cfg, prov, cons, app.PID, "app-ack", nil)

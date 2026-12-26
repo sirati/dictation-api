@@ -241,6 +241,17 @@ fn test_state_machine_illegal_transitions(env: &mut TestEnv) -> TestOutcome {
         "invalid_state",
         SHORT_TIMEOUT,
     ));
+    // §7.4: resolve_end in Starting fails invalid_state (phase checked before request_id)
+    try_fail!(p.call_err(
+        json!({ "op": "resolve_end", "session": sid, "request_id": 1, "accepted": true }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_err(
+        json!({ "op": "resolve_end", "session": sid, "request_id": 1, "accepted": false }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
     try_fail!(p.call_err(
         json!({ "op": "complete", "session": sid, "transcript": { "text": "x" } }),
         "invalid_state",
@@ -263,6 +274,17 @@ fn test_state_machine_illegal_transitions(env: &mut TestEnv) -> TestOutcome {
     // Phase 2: Capturing
     try_fail!(p.call_err(
         json!({ "op": "start_result", "session": sid, "accepted": true }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    // §6.2: accept / decline on an already-owned session -> invalid_state
+    try_fail!(c.call_err(
+        json!({ "op": "accept", "session": sid }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(c.call_err(
+        json!({ "op": "decline", "session": sid }),
         "invalid_state",
         SHORT_TIMEOUT,
     ));
@@ -301,6 +323,11 @@ fn test_state_machine_illegal_transitions(env: &mut TestEnv) -> TestOutcome {
         ));
     }
     try_fail!(c.call_err(
+        json!({ "op": "decline", "session": sid }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(c.call_err(
         json!({ "op": "ack", "session": sid, "applied": true }),
         "invalid_state",
         SHORT_TIMEOUT,
@@ -314,6 +341,11 @@ fn test_state_machine_illegal_transitions(env: &mut TestEnv) -> TestOutcome {
     try_fail!(c.expect_event("transcript", SHORT_TIMEOUT));
 
     // Phase 4: Delivering
+    try_fail!(c.call_err(
+        json!({ "op": "decline", "session": sid }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
     if has_feature(&cf, "context") {
         try_fail!(c.call_err(
             json!({ "op": "context", "session": sid, "context": null }),
@@ -376,6 +408,11 @@ fn test_state_machine_illegal_transitions(env: &mut TestEnv) -> TestOutcome {
     try_fail!(p.expect_event("finished", SHORT_TIMEOUT));
 
     // Phase 5: Terminated -> unknown_session
+    try_fail!(c.call_err(
+        json!({ "op": "decline", "session": sid }),
+        "unknown_session",
+        SHORT_TIMEOUT,
+    ));
     try_fail!(c.call_err(
         json!({ "op": "ack", "session": sid, "applied": true }),
         "unknown_session",

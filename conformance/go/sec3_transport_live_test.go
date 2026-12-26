@@ -95,14 +95,14 @@ func TestLive_Sec3_Framing_MalformedClosesConnection(t *testing.T) {
 	cfg := requireLiveBroker(t)
 	consSock := requireConsumerSock(t, cfg)
 
-	validHelloPrefix := `{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"org.x.a","name":"A"}}`
+	validHelloPrefix := `{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"org.x.a","name":"A"}}`
 
 	cases := []struct {
 		name    string
 		payload []byte
 	}{
 		{"raw_cr_crlf", []byte(validHelloPrefix + "\r\n")},
-		{"raw_cr_embedded", []byte("{\"id\":1,\"op\":\"hello\",\r\"major\":1,\"minor\":0,\"application\":{\"id\":\"a\",\"name\":\"a\"}}\n")},
+		{"raw_cr_embedded", []byte("{\"id\":1,\"op\":\"hello\",\r\"major\":0,\"minor\":1,\"application\":{\"id\":\"a\",\"name\":\"a\"}}\n")},
 		{"empty_line_bare_lf", []byte("\n")},
 		{"raw_nul_byte", []byte("{\"id\":1,\"op\":\"hello\x00\"}\n")},
 		{"raw_ctrl_0x01", []byte("{\"id\":1,\"op\":\"hello\x01\"}\n")},
@@ -112,12 +112,12 @@ func TestLive_Sec3_Framing_MalformedClosesConnection(t *testing.T) {
 		{"json_string_root", []byte("\"hello\"\n")},
 		{"json_number_root", []byte("42\n")},
 		{"trailing_tokens_same_line", []byte(validHelloPrefix + "{}\n")},
-		{"duplicate_top_level_key", []byte(`{"id":1,"id":2,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"a"}}` + "\n")},
-		{"duplicate_escaped_key", []byte(`{"id":1,"\u0069d":2,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"a"}}` + "\n")},
-		{"duplicate_nested_key", []byte(`{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"a","id":"b","name":"a"}}` + "\n")},
-		{"unpaired_high_surrogate", []byte(`{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"\uD800"}}` + "\n")},
-		{"unpaired_low_surrogate", []byte(`{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"\uDC00"}}` + "\n")},
-		{"high_surrogate_non_low", []byte(`{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"\uD800\u0041"}}` + "\n")},
+		{"duplicate_top_level_key", []byte(`{"id":1,"id":2,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"a"}}` + "\n")},
+		{"duplicate_escaped_key", []byte(`{"id":1,"\u0069d":2,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"a"}}` + "\n")},
+		{"duplicate_nested_key", []byte(`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","id":"b","name":"a"}}` + "\n")},
+		{"unpaired_high_surrogate", []byte(`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"\uD800"}}` + "\n")},
+		{"unpaired_low_surrogate", []byte(`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"\uDC00"}}` + "\n")},
+		{"high_surrogate_non_low", []byte(`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"\uD800\u0041"}}` + "\n")},
 	}
 
 	for _, tc := range cases {
@@ -136,23 +136,71 @@ func TestLive_Sec3_Framing_MalformedClosesConnection(t *testing.T) {
 		})
 	}
 
-	// §9.4: Broker MUST bound JSON nesting depth without crashing.
-	t.Run("excessive_json_nesting_depth", func(t *testing.T) {
+	// §8.3 & §9.4: Broker MUST enforce MAX_JSON_DEPTH (32 nested JSON containers).
+	t.Run("exact_max_json_depth_32_objects_accepted", func(t *testing.T) {
 		c := dialDirect(t, consSock)
-		deep := `{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"a","name":"a"},"x_deep":` +
-			strings.Repeat(`{"a":`, 512) + `1` + strings.Repeat(`}`, 512) + "}\n"
-		_ = c.WriteRaw([]byte(deep), 2*time.Second)
-		code, err := c.WaitClosed(2 * time.Second)
+		ok32 := `{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"org.conformance.d32","name":"D32"},"x_deep":` +
+			strings.Repeat(`{"a":`, MaxJSONDepth-1) + `1` + strings.Repeat(`}`, MaxJSONDepth-1) + "}\n"
+		if err := c.WriteRaw([]byte(ok32), 2*time.Second); err != nil {
+			t.Fatalf("write depth 32 objects: %v", err)
+		}
+		reply, _, err := c.ReadReply(1, 3*time.Second)
 		if err != nil {
-			t.Fatalf("Broker failed to close connection on excessive JSON nesting depth (512): %v", err)
+			t.Fatalf("expected depth %d objects accepted, got error: %v", MaxJSONDepth, err)
 		}
-		if code != "" && code != "protocol_error" {
-			t.Fatalf("unexpected disconnected code %q", code)
-		}
-		// Verify Broker is still alive and healthy after adversarial nesting.
-		probe := dialDirect(t, consSock)
-		helloConsumer(t, probe, "org.conformance.afterdeep", "After Deep", nil)
+		expectOK(t, reply)
 	})
+
+	t.Run("exact_max_json_depth_32_arrays_accepted", func(t *testing.T) {
+		c := dialDirect(t, consSock)
+		ok32 := `{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"org.conformance.d32a","name":"D32A"},"x_deep":` +
+			strings.Repeat(`[`, MaxJSONDepth-1) + `1` + strings.Repeat(`]`, MaxJSONDepth-1) + "}\n"
+		if err := c.WriteRaw([]byte(ok32), 2*time.Second); err != nil {
+			t.Fatalf("write depth 32 arrays: %v", err)
+		}
+		reply, _, err := c.ReadReply(1, 3*time.Second)
+		if err != nil {
+			t.Fatalf("expected depth %d arrays accepted, got error: %v", MaxJSONDepth, err)
+		}
+		expectOK(t, reply)
+	})
+
+	for _, tc := range []struct {
+		name    string
+		payload string
+	}{
+		{
+			"depth_33_objects_closes",
+			`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"a"},"x_deep":` +
+				strings.Repeat(`{"a":`, MaxJSONDepth) + `1` + strings.Repeat(`}`, MaxJSONDepth) + "}\n",
+		},
+		{
+			"depth_33_arrays_closes",
+			`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"a"},"x_deep":` +
+				strings.Repeat(`[`, MaxJSONDepth) + `1` + strings.Repeat(`]`, MaxJSONDepth) + "}\n",
+		},
+		{
+			"excessive_json_nesting_depth_512",
+			`{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"a"},"x_deep":` +
+				strings.Repeat(`{"a":`, 512) + `1` + strings.Repeat(`}`, 512) + "}\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := dialDirect(t, consSock)
+			_ = c.WriteRaw([]byte(tc.payload), 2*time.Second)
+			code, err := c.WaitClosed(2 * time.Second)
+			if err != nil {
+				t.Fatalf("Broker failed to close connection on %s: %v", tc.name, err)
+			}
+			if code != "" && code != "protocol_error" {
+				t.Fatalf("unexpected disconnected code %q", code)
+			}
+		})
+	}
+
+	// Verify Broker is still alive and healthy after adversarial nesting.
+	probe := dialDirect(t, consSock)
+	helloConsumer(t, probe, "org.conformance.afterdeep", "After Deep", nil)
 }
 
 // TestLive_Sec3_Framing_MaxFrameBytes verifies RFC-DRAFT §3.5 & §8.3 MAX_FRAME_BYTES
@@ -164,7 +212,7 @@ func TestLive_Sec3_Framing_MaxFrameBytes(t *testing.T) {
 	// Exact MAX_FRAME_BYTES (1048576 including '\n') valid hello frame using ignored unknown field (§4.2).
 	t.Run("exact_1048576_bytes_accepted", func(t *testing.T) {
 		c := dialDirect(t, consSock)
-		prefix := `{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"org.conformance.maxframe","name":"MaxFrame"},"x_pad":"`
+		prefix := `{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"org.conformance.maxframe","name":"MaxFrame"},"x_pad":"`
 		suffix := "\"}\n"
 		padLen := MaxFrameBytes - len(prefix) - len(suffix)
 		frame := make([]byte, 0, MaxFrameBytes)
@@ -187,7 +235,7 @@ func TestLive_Sec3_Framing_MaxFrameBytes(t *testing.T) {
 	// MAX_FRAME_BYTES + 1 (1048577 including '\n') MUST close connection.
 	t.Run("1048577_bytes_closes_connection", func(t *testing.T) {
 		c := dialDirect(t, consSock)
-		prefix := `{"id":1,"op":"hello","major":1,"minor":0,"application":{"id":"org.conformance.over","name":"Over"},"x_pad":"`
+		prefix := `{"id":1,"op":"hello","major":0,"minor":1,"application":{"id":"org.conformance.over","name":"Over"},"x_pad":"`
 		suffix := "\"}\n"
 		padLen := (MaxFrameBytes + 1) - len(prefix) - len(suffix)
 		frame := make([]byte, 0, MaxFrameBytes+1)
@@ -234,13 +282,37 @@ func TestLive_Sec3_Framing_MaxFrameBytes(t *testing.T) {
 	})
 }
 
-// TestLive_Sec3_Envelope_MutualExclusivity_And_IDBounds verifies RFC-DRAFT §3.5 flat
-// mutually exclusive envelope shapes and UInt32 command id rules.
+// TestLive_Sec3_Envelope_MutualExclusivity_And_IDBounds verifies RFC-DRAFT §3.5:
+// any peer-sent frame lacking a UInt32 id or String op, or including response/event
+// envelope keys (ok, error, event), is a protocol error and closes the connection
+// immediately (optionally preceded by disconnected(code: "protocol_error")).
 func TestLive_Sec3_Envelope_MutualExclusivity_And_IDBounds(t *testing.T) {
 	cfg := requireLiveBroker(t)
 	consSock := requireConsumerSock(t, cfg)
 
-	// Frames without a valid UInt32 id cannot receive an ErrorResponse and MUST close.
+	preHelloCases := []struct {
+		name string
+		raw  string
+	}{
+		{"missing_id", `{"op":"hello","major":0,"minor":1,"application":{"id":"a","name":"A"}}`},
+		{"op_and_ok", `{"id":1,"op":"hello","ok":{}}`},
+	}
+	for _, tc := range preHelloCases {
+		t.Run("pre_hello/"+tc.name, func(t *testing.T) {
+			c := dialDirect(t, consSock)
+			if err := c.WriteLine([]byte(tc.raw), 2*time.Second); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			code, err := c.WaitClosed(2 * time.Second)
+			if err != nil {
+				t.Fatalf("expected Broker to close connection on pre-hello %s: %v", tc.name, err)
+			}
+			if code != "" && code != "protocol_error" {
+				t.Fatalf("expected disconnected code protocol_error or bare EOF on %s, got %q", tc.name, code)
+			}
+		})
+	}
+
 	mustCloseCases := []struct {
 		name string
 		raw  string
@@ -250,7 +322,16 @@ func TestLive_Sec3_Envelope_MutualExclusivity_And_IDBounds(t *testing.T) {
 		{"id_exceeds_uint32", `{"id":4294967296,"op":"query_active"}`},
 		{"float_id", `{"id":1.5,"op":"query_active"}`},
 		{"string_id", `{"id":"1","op":"query_active"}`},
+		{"null_id", `{"id":null,"op":"query_active"}`},
+		{"missing_op", `{"id":99}`},
+		{"int_op", `{"id":99,"op":123}`},
+		{"null_op", `{"id":99,"op":null}`},
 		{"event_from_peer", `{"event":"active_cleared"}`},
+		{"ok_from_peer", `{"id":99,"ok":{}}`},
+		{"error_from_peer", `{"id":99,"error":{"code":"error","message":"x"}}`},
+		{"op_and_ok", `{"id":99,"op":"query_active","ok":{}}`},
+		{"op_and_error", `{"id":99,"op":"query_active","error":{"code":"error","message":"x"}}`},
+		{"op_and_event", `{"id":99,"op":"query_active","event":"active_cleared"}`},
 	}
 	for _, tc := range mustCloseCases {
 		t.Run("must_close/"+tc.name, func(t *testing.T) {
@@ -259,45 +340,13 @@ func TestLive_Sec3_Envelope_MutualExclusivity_And_IDBounds(t *testing.T) {
 			if err := c.WriteLine([]byte(tc.raw), 2*time.Second); err != nil {
 				t.Fatalf("write: %v", err)
 			}
-			if _, err := c.WaitClosed(2 * time.Second); err != nil {
+			code, err := c.WaitClosed(2 * time.Second)
+			if err != nil {
 				t.Fatalf("expected Broker to close connection on %s: %v", tc.name, err)
 			}
-		})
-	}
-
-	// Frames with a valid UInt32 id that violate mutual exclusivity (combining op with ok/error/event)
-	// MUST either close the connection (protocol_error) or reject with invalid_argument.
-	mutualExclCases := []struct {
-		name string
-		raw  string
-	}{
-		{"op_and_ok", `{"id":99,"op":"query_active","ok":{}}`},
-		{"op_and_error", `{"id":99,"op":"query_active","error":{"code":"error","message":"x"}}`},
-		{"op_and_event", `{"id":99,"op":"query_active","event":"active_cleared"}`},
-		{"missing_op", `{"id":99}`},
-	}
-	for _, tc := range mutualExclCases {
-		t.Run("mutual_excl/"+tc.name, func(t *testing.T) {
-			c := dialDirect(t, consSock)
-			helloConsumer(t, c, "org.conformance.env2", "Env2", nil)
-			if err := c.WriteLine([]byte(tc.raw), 2*time.Second); err != nil {
-				t.Fatalf("write: %v", err)
+			if code != "" && code != "protocol_error" {
+				t.Fatalf("expected disconnected code protocol_error or bare EOF on %s, got %q", tc.name, code)
 			}
-			f, err := c.ReadFrame(2 * time.Second)
-			if err != nil {
-				if isConnClosedErr(err) {
-					return // Closed connection immediately: valid per §3.5.
-				}
-				t.Fatalf("unexpected error reading response to %s: %v", tc.name, err)
-			}
-			if f.Kind == EnvelopeEvent && f.Event == "disconnected" {
-				_, err := c.WaitClosed(2 * time.Second)
-				if err != nil {
-					t.Fatalf("Broker sent disconnected but kept connection open: %v", err)
-				}
-				return
-			}
-			expectError(t, f, "invalid_argument")
 		})
 	}
 }
@@ -317,7 +366,7 @@ func TestLive_Sec3_DuplicateInFlightID_And_IDReuseAfterReply(t *testing.T) {
 	helloProvider(t, prov, "DupID Provider", allCoreFeatures())
 	// Reuse id=1 after hello completes (send hello with id=1, then unknown op with id=1).
 	if err := cons.SendCmdWithID(1, "hello", map[string]any{
-		"major": 1, "minor": 0,
+		"major": 0, "minor": 1,
 		"application": map[string]any{"id": "org.conformance.dupid", "name": "DupID"},
 		"features":    allCoreFeatures(),
 	}); err != nil {

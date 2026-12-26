@@ -1,8 +1,8 @@
-# DDP 1.0 Rust conformance suite
+# DDP 0.1 Rust conformance suite
 
-Independent, black-box conformance test runner for the Desktop Dictation Protocol (DDP) 1.0 RFC-Draft.
+Independent, black-box conformance test runner for the Desktop Dictation Protocol (DDP) 0.1 RFC-Draft.
 
-This suite tests any DDP 1.0 Broker strictly over local `AF_UNIX` `SOCK_STREAM` IPC and `$DICTATION_API_HOME/endpoint.json` (RFC §3). It does not import or depend on any protocol implementation. Each test case constructs raw JSON or raw wire bytes, inspects exact responses and event ordering, and maps directly to an RFC section (§2 through §9).
+This suite tests any DDP 0.1 Broker strictly over local `AF_UNIX` `SOCK_STREAM` IPC and `$DICTATION_API_HOME/endpoint.json` (RFC §3). It does not import or depend on any protocol implementation. Each test case constructs raw JSON or raw wire bytes, inspects exact responses and event ordering, and maps directly to an RFC section (§2 through §9).
 
 ## Directory layout
 

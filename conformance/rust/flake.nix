@@ -1,5 +1,5 @@
 {
-  description = "Independent black-box Rust conformance suite for Desktop Dictation Protocol (DDP) 1.0";
+  description = "Independent black-box Rust conformance suite for Desktop Dictation Protocol (DDP) 0.1";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";

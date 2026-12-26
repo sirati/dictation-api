@@ -1,4 +1,4 @@
-//! Registry assembling all DDP 1.0 black-box conformance tests in RFC section order.
+//! Registry assembling all DDP 0.1 black-box conformance tests in RFC section order.
 
 pub mod s02_types;
 pub mod s03_transport;

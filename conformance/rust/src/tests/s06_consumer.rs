@@ -10,7 +10,9 @@ use crate::harness::{
     consumer_hello, has_feature, provider_hello, start_captured_session, TestCase, TestEnv,
     TestOutcome, TestRequirements, SHORT_TIMEOUT,
 };
-use crate::validate::{is_absent_or_null, validate_session_snapshot, validate_target_binding};
+use crate::validate::{
+    is_absent_or_null, validate_session_snapshot, validate_session_status, validate_target_binding,
+};
 use crate::wire::ReadEvent;
 use crate::{check, try_fail, try_outcome};
 
@@ -147,8 +149,8 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s06_end_intent_timeout_and_stalled_allowed",
             section: "§6.4",
-            title: "Permit end while stalled=true and reply accepted:false, code:timeout after END_INTENT_TIMEOUT (5 s)",
-            rfc_ref: "RFC §6.4 & §8.3: end allowed while stalled=true; END_INTENT_TIMEOUT=5s replies {accepted:false, code:timeout} and stays Capturing.",
+            title: "Permit end while stalled=true (status(stalled=false) before accepted=true on resolve_end) and reply timeout after END_INTENT_TIMEOUT (5 s)",
+            rfc_ref: "RFC §5.4.3, §6.4 & §8.3: end allowed while stalled=true; resolve_end(true) while stalled emits status(stalled=false) before {accepted:true}; END_INTENT_TIMEOUT=5s replies {accepted:false, code:timeout}.",
             req: TestRequirements::both_focus().with_timeout(),
             run: test_end_intent_timeout_and_stalled,
         },
@@ -467,9 +469,14 @@ fn test_offer_accept_decline_semantics(env: &mut TestEnv) -> TestOutcome {
     try_fail!(validate_target_binding(&tu1));
     check!(tu1.get("captured").and_then(Value::as_bool) == Some(true), "expected captured: {tu1}");
 
-    // Already-owning Consumer calling accept again -> invalid_state (§6.2)
+    // Already-owning Consumer calling accept or decline -> invalid_state (§6.2)
     try_fail!(ca.call_err(
         json!({ "op": "accept", "session": sid1 }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(ca.call_err(
+        json!({ "op": "decline", "session": sid1 }),
         "invalid_state",
         SHORT_TIMEOUT,
     ));
@@ -1126,7 +1133,9 @@ fn test_end_intent_semantics(env: &mut TestEnv) -> TestOutcome {
         "unexpected rejected EndReply: {rep1}"
     );
 
-    // Still Capturing -> second end gets request_id 2 -> resolve_end(accepted: true)
+    // Still Capturing (and NOT stalled) -> second end gets request_id 2 -> resolve_end(accepted: true)
+    // §6.4: transitions phase and status.phase to "processing" and replies {accepted: true}
+    // WITHOUT emitting a separate status event when stalled was already false.
     let end2 = try_fail!(c.send_cmd(json!({ "op": "end", "session": sid })));
     let (er2, _) = try_fail!(p.expect_event("end_requested", SHORT_TIMEOUT));
     let rid2 = try_fail!(er2.get("request_id").and_then(Value::as_u64).ok_or("no request_id"));
@@ -1135,11 +1144,27 @@ fn test_end_intent_semantics(env: &mut TestEnv) -> TestOutcome {
         json!({ "op": "resolve_end", "session": sid, "request_id": rid2, "accepted": true }),
         SHORT_TIMEOUT,
     ));
-    let (rep2, _) = try_fail!(c.read_reply(end2, SHORT_TIMEOUT));
+    let (rep2, evs2) = try_fail!(c.read_reply(end2, SHORT_TIMEOUT));
+    check!(
+        evs2.is_empty(),
+        "resolve_end(accepted:true) while not stalled must NOT emit status before reply, got {evs2:?}"
+    );
     check!(
         rep2.pointer("/ok/accepted").and_then(Value::as_bool) == Some(true),
         "expected accepted:true, got {rep2}"
     );
+    try_fail!(c.expect_silence(Duration::from_millis(150)));
+    // Confirm transition to Processing: further end -> invalid_state; backward phase -> invalid_argument
+    try_fail!(c.call_err(
+        json!({ "op": "end", "session": sid }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_err(
+        json!({ "op": "status", "session": sid, "status": { "phase": "capturing", "state": "ok" } }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
     try_fail!(c.call_ok(json!({ "op": "cancel", "session": sid }), SHORT_TIMEOUT));
     try_fail!(p.expect_event("ended", SHORT_TIMEOUT));
 
@@ -1241,6 +1266,47 @@ fn test_end_intent_timeout_and_stalled(env: &mut TestEnv) -> TestOutcome {
     ));
 
     try_fail!(p.call_ok(json!({ "op": "cancel", "session": sid }), SHORT_TIMEOUT));
+    try_fail!(c.expect_event("ended", SHORT_TIMEOUT));
+
+    // Second check (§5.4.3 & §6.4): resolve_end(accepted: true) while stalled == true MUST emit
+    // status(stalled: false) BEFORE { "accepted": true }, emit no second status event after it,
+    // and transition both phase and status.phase to "processing".
+    let (sid2, _, _) = try_fail!(start_captured_session(&mut c, &mut p, None));
+    let (st2, _) = try_fail!(c.expect_event("status", Duration::from_secs(3)));
+    check!(
+        st2.pointer("/status/stalled").and_then(Value::as_bool) == Some(true),
+        "expected stalled=true on sid2: {st2}"
+    );
+    let end_id2 = try_fail!(c.send_cmd(json!({ "op": "end", "session": sid2 })));
+    let (er2, _) = try_fail!(p.expect_event("end_requested", SHORT_TIMEOUT));
+    let rid2 = try_fail!(er2.get("request_id").and_then(Value::as_u64).ok_or("no request_id"));
+
+    try_fail!(p.call_ok(
+        json!({ "op": "resolve_end", "session": sid2, "request_id": rid2, "accepted": true }),
+        SHORT_TIMEOUT,
+    ));
+    let f1 = try_fail!(c.expect_frame(SHORT_TIMEOUT));
+    let f2 = try_fail!(c.expect_frame(SHORT_TIMEOUT));
+    check!(
+        f1.get("event").and_then(Value::as_str) == Some("status")
+            && f1.pointer("/status/stalled").and_then(Value::as_bool) == Some(false),
+        "resolve_end(accepted:true) while stalled MUST emit status(stalled:false) BEFORE reply, got {f1} then {f2}"
+    );
+    try_fail!(validate_session_status(&f1["status"]));
+    check!(
+        f2.get("id").and_then(Value::as_u64) == Some(end_id2 as u64)
+            && f2.pointer("/ok/accepted").and_then(Value::as_bool) == Some(true),
+        "expected EndReply(accepted:true) immediately after stall-clearing status, got {f2}"
+    );
+    try_fail!(c.expect_silence(Duration::from_millis(150)));
+    // Wait for next STALL_TIMEOUT (1 s) in Processing to verify status.phase == "processing".
+    let (st_proc, _) = try_fail!(c.expect_event("status", Duration::from_secs(3)));
+    check!(
+        st_proc.pointer("/status/phase").and_then(Value::as_str) == Some("processing")
+            && st_proc.pointer("/status/stalled").and_then(Value::as_bool) == Some(true),
+        "resolve_end(accepted:true) must update status.phase to 'processing', got {st_proc}"
+    );
+    try_fail!(p.call_ok(json!({ "op": "cancel", "session": sid2 }), SHORT_TIMEOUT));
     try_fail!(c.expect_event("ended", SHORT_TIMEOUT));
     TestOutcome::Pass
 }
