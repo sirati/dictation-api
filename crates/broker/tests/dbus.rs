@@ -182,6 +182,7 @@ async fn scenario() -> Result<(), Box<dyn std::error::Error>> {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
             name: "D-Bus FD Provider".into(),
+            role: None,
             features: Vec::new(),
         },
     );
@@ -230,7 +231,9 @@ async fn scenario() -> Result<(), Box<dyn std::error::Error>> {
             transcript: Transcript {
                 text: "D-Bus FD transcript".into(),
                 submit: true,
+                acked_edit_revision: None,
             },
+            post_process: None,
         },
     );
 

@@ -37,6 +37,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 Transcript {
                     text: "native focus transcript".into(),
                     submit: false,
+                    acked_edit_revision: None,
                 },
             )?;
             if !matches!(

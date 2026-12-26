@@ -7,7 +7,14 @@ from ._native import BrokerConnection
 
 PROTOCOL_MAJOR = 0
 PROTOCOL_MINOR = 1
-CORE_FEATURES = ("visualization", "live_transcript", "end_intent", "context")
+CORE_FEATURES = (
+    "visualization",
+    "live_transcript",
+    "live_transcript_edit",
+    "end_intent",
+    "context",
+)
+PROCESSING_FEATURES = ("live_transcript", "live_transcript_edit", "context")
 
 _API_ERROR_PREFIX = "DDP_API_ERROR:"
 _DISCONNECTED_PREFIX = "DDP_DISCONNECTED:"
@@ -26,8 +33,10 @@ _CONSUMER_EVENTS = frozenset({
 
 _PROVIDER_EVENTS = frozenset({
     "start_session",
+    "process_session",
     "target_updated",
     "context",
+    "live_transcript_edit",
     "end_requested",
     "finished",
     "ended",
@@ -203,6 +212,28 @@ class Consumer(Connection):
     def context(self, session, context):
         self.request_raw({"op": "context", "session": session, "context": context})
 
+    def live_transcript_edit(
+        self,
+        session,
+        edit=None,
+        *,
+        edit_revision=None,
+        base_revision=None,
+        text=None,
+    ):
+        if edit is None:
+            if edit_revision is None or base_revision is None or text is None:
+                raise ValueError(
+                    "live_transcript_edit requires either edit dict or "
+                    "edit_revision, base_revision, and text"
+                )
+            edit = {
+                "edit_revision": edit_revision,
+                "base_revision": base_revision,
+                "text": text,
+            }
+        self.request_raw({"op": "live_transcript_edit", "session": session, "edit": edit})
+
     def end(self, session):
         return self.request_raw({"op": "end", "session": session})
 
@@ -252,8 +283,17 @@ class Consumer(Connection):
 class Provider(Connection):
     """High-level DDP 0.1 Provider client (performs `hello` on initialization)."""
 
-    def __init__(self, name, endpoint=None, *, features=None, socket_path=None):
+    def __init__(
+        self,
+        name,
+        endpoint=None,
+        *,
+        role="capture",
+        features=None,
+        socket_path=None,
+    ):
         super().__init__("provider", endpoint=endpoint, socket_path=socket_path)
+        self._provider_role = "capture" if role is None else role
         self.protocol_minor = 0
         self.features = ()
         try:
@@ -263,6 +303,8 @@ class Provider(Connection):
                 "minor": PROTOCOL_MINOR,
                 "name": name,
             }
+            if role is not None:
+                req["role"] = role
             if features:
                 req["features"] = list(features)
             reply = self.request_raw(req)
@@ -277,9 +319,44 @@ class Provider(Connection):
             self.close()
             raise
 
+    @property
+    def role(self):
+        return self._provider_role
+
     @classmethod
-    def connect(cls, name, endpoint=None, *, features=None, socket_path=None):
-        return cls(name, endpoint=endpoint, features=features, socket_path=socket_path)
+    def connect(
+        cls,
+        name,
+        endpoint=None,
+        *,
+        role="capture",
+        features=None,
+        socket_path=None,
+    ):
+        return cls(
+            name,
+            endpoint=endpoint,
+            role=role,
+            features=features,
+            socket_path=socket_path,
+        )
+
+    @classmethod
+    def connect_processor(
+        cls,
+        name,
+        endpoint=None,
+        *,
+        features=None,
+        socket_path=None,
+    ):
+        return cls(
+            name,
+            endpoint=endpoint,
+            role="processor",
+            features=features,
+            socket_path=socket_path,
+        )
 
     def has_feature(self, feature):
         return feature in self.features
@@ -302,7 +379,16 @@ class Provider(Connection):
                 frame["bands"] = list(bands)
         self.request_raw({"op": "visualization", "session": session, "frame": frame})
 
-    def live_transcript(self, session, transcript=None, *, revision=None, stable="", tentative=""):
+    def live_transcript(
+        self,
+        session,
+        transcript=None,
+        *,
+        revision=None,
+        stable="",
+        tentative="",
+        acked_edit_revision=None,
+    ):
         if transcript is None:
             if revision is None:
                 raise ValueError("live_transcript requires either transcript or revision")
@@ -311,6 +397,11 @@ class Provider(Connection):
                 "stable": stable,
                 "tentative": tentative,
             }
+            if acked_edit_revision is not None:
+                transcript["acked_edit_revision"] = acked_edit_revision
+        elif acked_edit_revision is not None:
+            transcript = dict(transcript)
+            transcript["acked_edit_revision"] = acked_edit_revision
         self.request_raw({"op": "live_transcript", "session": session, "transcript": transcript})
 
     def status(
@@ -352,17 +443,31 @@ class Provider(Connection):
             payload["message"] = message
         self.request_raw(payload)
 
-    def complete(self, session, transcript=None, submit=False, *, text=None):
+    def complete(
+        self,
+        session,
+        transcript=None,
+        submit=False,
+        *,
+        text=None,
+        acked_edit_revision=None,
+        post_process=None,
+    ):
         if isinstance(transcript, dict):
-            payload_transcript = transcript
+            payload_transcript = dict(transcript)
+            if acked_edit_revision is not None:
+                payload_transcript["acked_edit_revision"] = acked_edit_revision
         else:
             actual_text = transcript if isinstance(transcript, str) else text
             if actual_text is None:
                 raise ValueError("complete requires a transcript dict or text string")
             payload_transcript = {"text": actual_text, "submit": bool(submit)}
-        self.request_raw(
-            {"op": "complete", "session": session, "transcript": payload_transcript}
-        )
+            if acked_edit_revision is not None:
+                payload_transcript["acked_edit_revision"] = acked_edit_revision
+        payload = {"op": "complete", "session": session, "transcript": payload_transcript}
+        if post_process is not None:
+            payload["post_process"] = bool(post_process)
+        self.request_raw(payload)
 
     def cancel(self, session, code=None, message=None):
         payload = {"op": "cancel", "session": session}
@@ -405,6 +510,7 @@ __all__ = [
     "PROTOCOL_MAJOR",
     "PROTOCOL_MINOR",
     "CORE_FEATURES",
+    "PROCESSING_FEATURES",
     "DictationError",
     "DictationBrokerError",
     "DictationDisconnectedError",

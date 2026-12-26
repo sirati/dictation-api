@@ -3,15 +3,17 @@
 use dictation_protocol::{
     constants::{
         CORE_FEATURES, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT, FEATURE_CONTEXT, FEATURE_END_INTENT,
-        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, FOCUS_QUERY_WINDOW, HELLO_TIMEOUT,
-        OFFER_TIMEOUT, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_TIMEOUT, STALL_TIMEOUT,
-        START_TIMEOUT, disconnected_codes, end_reject_codes, ended_codes, error_codes,
+        FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_VISUALIZATION,
+        FOCUS_QUERY_WINDOW, HELLO_TIMEOUT, OFFER_TIMEOUT, PROCESSING_FEATURES, PROTOCOL_MAJOR,
+        PROTOCOL_MINOR, PROVIDER_TIMEOUT, STALL_TIMEOUT, START_TIMEOUT, disconnected_codes,
+        end_reject_codes, ended_codes, error_codes, status_codes, status_states,
     },
     consumer::{ActiveStatusReply, ConsumerEvent, ConsumerRequest, EndReply, SessionSnapshot},
-    provider::{BeginReply, ProviderEvent, ProviderRequest},
+    provider::{BeginReply, ProviderEvent, ProviderRequest, ProviderRole},
     types::{
         ApiError, ApplicationInfo, DictationContext, DisconnectedEvent, EmptyOk, HelloReply,
-        LiveTranscript, Role, SessionPhase, SessionStatus, Transcript, VisualizationFrame,
+        LiveTranscript, LiveTranscriptEdit, Role, SessionPhase, SessionStatus, Transcript,
+        VisualizationFrame,
     },
     validation::intersect_features,
     wire::{CommandParseError, HelloMajorCheck, RawCommand},
@@ -19,7 +21,7 @@ use dictation_protocol::{
 use serde::Serialize;
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -115,8 +117,8 @@ pub enum CoreAction {
     ConsumerEvent { conn: ConnId, event: ConsumerEvent },
     /// Enqueue a `ProviderEvent` on Provider connection `conn`.
     ProviderEvent { conn: ConnId, event: ProviderEvent },
-    /// Purge any undelivered `context` events for `session` from Provider `conn`'s queue
-    /// before subsequent `target_updated` delivery (RFC §3.5, §6.3).
+    /// Purge any undelivered `context` or `live_transcript_edit` events for `session` from
+    /// Provider `conn`'s queue before subsequent `target_updated` delivery (RFC §3.5, §6.3).
     PurgeProviderContext { conn: ConnId, session: String },
     /// Flush pending outbound frames and close `conn`, optionally after writing `disconnected`.
     CloseConnection {
@@ -137,6 +139,7 @@ enum PeerHandshake {
         #[allow(dead_code)]
         minor: u32,
         name: String,
+        role: ProviderRole,
         features: Vec<String>,
     },
 }
@@ -162,9 +165,21 @@ impl Peer {
         }
     }
 
-    fn provider_info(&self) -> Option<(&str, &[String])> {
+    fn provider_info(&self) -> Option<(&str, ProviderRole, &[String])> {
         match &self.handshake {
-            Some(PeerHandshake::Provider { name, features, .. }) => Some((name, features)),
+            Some(PeerHandshake::Provider {
+                name,
+                role,
+                features,
+                ..
+            }) => Some((name, *role, features)),
+            _ => None,
+        }
+    }
+
+    fn provider_role(&self) -> Option<ProviderRole> {
+        match &self.handshake {
+            Some(PeerHandshake::Provider { role, .. }) => Some(*role),
             _ => None,
         }
     }
@@ -212,9 +227,16 @@ struct PendingEnd {
 #[derive(Debug, Clone)]
 struct Session {
     id: String,
-    provider: ConnId,
-    provider_name: String,
-    provider_features: Vec<String>,
+    capture_provider: ConnId,
+    capture_provider_alive: bool,
+    capture_provider_name: String,
+    capture_provider_features: Vec<String>,
+    active_stage: Option<ConnId>,
+    active_stage_features: Vec<String>,
+    in_post_processing: bool,
+    any_processor_ran: bool,
+    remaining_processors: VecDeque<ConnId>,
+    stage_transcript: Option<Transcript>,
     phase: LifecyclePhase,
     target: Option<ConnId>,
     start_consumer_cmd_id: Option<u32>,
@@ -225,6 +247,10 @@ struct Session {
     delivery_deadline: Option<Instant>,
     status: SessionStatus,
     latest_transcript: Option<LiveTranscript>,
+    last_revision: u64,
+    latest_live_edit: Option<LiveTranscriptEdit>,
+    last_edit_revision: u64,
+    latest_context: Option<DictationContext>,
     pending_end: Option<PendingEnd>,
     last_request_id: u64,
     last_activity: Instant,
@@ -456,10 +482,10 @@ impl Core {
                 "another dictation session is currently starting or capturing",
             ));
         }
-        let Some((provider_id, provider_name, provider_features)) = self.select_provider() else {
+        let Some((provider_id, provider_name, provider_features)) = self.select_capture_provider() else {
             return Err(ApiError::new(
                 error_codes::PROVIDER_UNAVAILABLE,
-                "no provider connected",
+                "no capture provider connected",
             ));
         };
 
@@ -468,9 +494,16 @@ impl Core {
             session_id.clone(),
             Session {
                 id: session_id.clone(),
-                provider: provider_id.clone(),
-                provider_name,
-                provider_features,
+                capture_provider: provider_id.clone(),
+                capture_provider_alive: true,
+                capture_provider_name: provider_name,
+                capture_provider_features: provider_features.clone(),
+                active_stage: Some(provider_id.clone()),
+                active_stage_features: provider_features,
+                in_post_processing: false,
+                any_processor_ran: false,
+                remaining_processors: VecDeque::new(),
+                stage_transcript: None,
                 phase: LifecyclePhase::Starting,
                 target: None,
                 start_consumer_cmd_id: None,
@@ -481,6 +514,10 @@ impl Core {
                 delivery_deadline: None,
                 status: SessionStatus::initial_capturing(),
                 latest_transcript: None,
+                last_revision: 0,
+                latest_live_edit: None,
+                last_edit_revision: 0,
+                latest_context: None,
                 pending_end: None,
                 last_request_id: 0,
                 last_activity: now,
@@ -553,14 +590,16 @@ impl Core {
             // 2. START_TIMEOUT (5 s, RFC §6.2, §7.2).
             if session.start_deadline.is_some_and(|d| d <= now) {
                 let s = self.sessions.remove(&sid).unwrap();
-                self.emit_provider(
-                    &s.provider,
-                    ProviderEvent::Ended {
-                        session: sid.clone(),
-                        code: ended_codes::TIMEOUT.into(),
-                        message: Some("start_session timed out".into()),
-                    },
-                );
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                    self.emit_provider(
+                        &s.capture_provider,
+                        ProviderEvent::Ended {
+                            session: sid.clone(),
+                            code: ended_codes::TIMEOUT.into(),
+                            message: Some("start_session timed out".into()),
+                        },
+                    );
+                }
                 if let (Some(target), Some(cmd_id)) = (s.target, s.start_consumer_cmd_id) {
                     self.reply_error(
                         &target,
@@ -574,53 +613,83 @@ impl Core {
                 continue;
             }
 
-            // 3. PROVIDER_TIMEOUT (30 s, RFC §5.4.3) — check BEFORE STALL_TIMEOUT / END_INTENT_TIMEOUT.
+            // 3. PROVIDER_TIMEOUT (30 s, RFC §5.4.3, §7.5) — check BEFORE STALL_TIMEOUT / END_INTENT_TIMEOUT.
             if session.watchdog_armed() && session.last_activity + PROVIDER_TIMEOUT <= now {
-                let s = self.sessions.remove(&sid).unwrap();
-                if s.phase == LifecyclePhase::Capturing {
-                    self.notify_active_cleared(&sid, None);
-                }
-                if let Some(target) = &s.target {
-                    if let Some(pe) = &s.pending_end {
-                        self.reply_error(
-                            target,
-                            pe.consumer_cmd_id,
-                            ApiError::new(
-                                error_codes::INVALID_STATE,
-                                "session terminated due to provider timeout",
-                            ),
-                        );
+                if session.in_post_processing {
+                    let timed_out_proc = session.active_stage.clone();
+                    let fallback = session
+                        .stage_transcript
+                        .clone()
+                        .expect("stage_transcript present in post-processing");
+                    if let Some(proc_id) = timed_out_proc {
+                        if self.peers.contains_key(&proc_id) {
+                            self.emit_provider(
+                                &proc_id,
+                                ProviderEvent::Ended {
+                                    session: sid.clone(),
+                                    code: ended_codes::TIMEOUT.into(),
+                                    message: Some("processor timed out".into()),
+                                },
+                            );
+                        }
                     }
-                    self.emit_consumer(
-                        target,
-                        ConsumerEvent::Ended {
-                            session: sid.clone(),
-                            code: ended_codes::TIMEOUT.into(),
-                            message: Some("provider timed out".into()),
-                        },
-                    );
+                    self.advance_pipeline(&sid, fallback, now);
+                    if !self.sessions.contains_key(&sid) {
+                        continue;
+                    }
                 } else {
-                    for offered in &s.pending_offers {
+                    let s = self.sessions.remove(&sid).unwrap();
+                    if s.phase == LifecyclePhase::Capturing {
+                        self.notify_active_cleared(&sid, None);
+                    }
+                    if let Some(target) = &s.target {
+                        if let Some(pe) = &s.pending_end {
+                            self.reply_error(
+                                target,
+                                pe.consumer_cmd_id,
+                                ApiError::new(
+                                    error_codes::INVALID_STATE,
+                                    "session terminated due to provider timeout",
+                                ),
+                            );
+                        }
                         self.emit_consumer(
-                            offered,
+                            target,
                             ConsumerEvent::Ended {
                                 session: sid.clone(),
                                 code: ended_codes::TIMEOUT.into(),
                                 message: Some("provider timed out".into()),
                             },
                         );
+                    } else {
+                        for offered in &s.pending_offers {
+                            self.emit_consumer(
+                                offered,
+                                ConsumerEvent::Ended {
+                                    session: sid.clone(),
+                                    code: ended_codes::TIMEOUT.into(),
+                                    message: Some("provider timed out".into()),
+                                },
+                            );
+                        }
                     }
+                    if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                        self.emit_provider(
+                            &s.capture_provider,
+                            ProviderEvent::Ended {
+                                session: sid,
+                                code: ended_codes::TIMEOUT.into(),
+                                message: Some("provider timed out".into()),
+                            },
+                        );
+                    }
+                    continue;
                 }
-                self.emit_provider(
-                    &s.provider,
-                    ProviderEvent::Ended {
-                        session: sid,
-                        code: ended_codes::TIMEOUT.into(),
-                        message: Some("provider timed out".into()),
-                    },
-                );
-                continue;
             }
+
+            let Some(session) = self.sessions.get(&sid) else {
+                continue;
+            };
 
             // 4. DELIVERY_TIMEOUT (10 s, RFC §6.4, §7.4).
             if session.delivery_deadline.is_some_and(|d| d <= now) {
@@ -635,12 +704,13 @@ impl Core {
                         },
                     );
                 }
-                if self.peers.contains_key(&s.provider) {
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                     self.emit_provider(
-                        &s.provider,
+                        &s.capture_provider,
                         ProviderEvent::Finished {
                             session: sid,
                             applied: false,
+                            transcript: None,
                             message: Some("delivery timed out".into()),
                         },
                     );
@@ -648,13 +718,16 @@ impl Core {
                 continue;
             }
 
-            // 5. OFFER_TIMEOUT (5 s, RFC §6.2).
+            // 5. OFFER_TIMEOUT (5 s, RFC §6.2, §7.3).
             if session.offer_deadline.is_some_and(|d| d <= now) {
                 let s = self.sessions.get_mut(&sid).unwrap();
                 let expired_offers = std::mem::take(&mut s.pending_offers);
                 s.offer_deadline = None;
                 let phase = s.phase;
-                let provider = s.provider.clone();
+                let in_post = s.in_post_processing;
+                let capture_alive = s.capture_provider_alive;
+                let capture_provider = s.capture_provider.clone();
+                let active_stage = s.active_stage.clone();
                 for offered in expired_offers {
                     self.emit_consumer(
                         &offered,
@@ -666,29 +739,67 @@ impl Core {
                     );
                 }
                 if phase == LifecyclePhase::Delivering {
-                    self.sessions.remove(&sid);
-                    if self.peers.contains_key(&provider) {
+                    let s = self.sessions.remove(&sid).unwrap();
+                    if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                         self.emit_provider(
-                            &provider,
+                            &s.capture_provider,
                             ProviderEvent::Finished {
                                 session: sid,
                                 applied: false,
+                                transcript: if s.any_processor_ran {
+                                    s.pending_transcript
+                                } else {
+                                    None
+                                },
                                 message: Some("offer timed out".into()),
                             },
                         );
                     }
                     continue;
-                } else if self.peers.contains_key(&provider) {
-                    self.emit_provider(
-                        &provider,
-                        ProviderEvent::TargetUpdated {
-                            session: sid.clone(),
-                            captured: false,
-                            target: None,
-                            context: None,
-                            features: Vec::new(),
-                        },
-                    );
+                } else if in_post && !capture_alive {
+                    self.sessions.remove(&sid);
+                    if let Some(proc_id) = active_stage {
+                        if self.peers.contains_key(&proc_id) {
+                            self.emit_provider(
+                                &proc_id,
+                                ProviderEvent::Ended {
+                                    session: sid,
+                                    code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                    message: None,
+                                },
+                            );
+                        }
+                    }
+                    continue;
+                } else {
+                    if capture_alive && self.peers.contains_key(&capture_provider) {
+                        self.emit_provider(
+                            &capture_provider,
+                            ProviderEvent::TargetUpdated {
+                                session: sid.clone(),
+                                captured: false,
+                                target: None,
+                                context: None,
+                                features: Vec::new(),
+                            },
+                        );
+                    }
+                    if in_post {
+                        if let Some(proc_id) = active_stage {
+                            if self.peers.contains_key(&proc_id) {
+                                self.emit_provider(
+                                    &proc_id,
+                                    ProviderEvent::TargetUpdated {
+                                        session: sid.clone(),
+                                        captured: false,
+                                        target: None,
+                                        context: None,
+                                        features: Vec::new(),
+                                    },
+                                );
+                            }
+                        }
+                    }
                 }
             }
 
@@ -760,20 +871,24 @@ impl Core {
         }
     }
 
-    /// Handle peer disconnection per the full 4-phase disconnect matrix (RFC §5.2).
-    pub fn disconnect(&mut self, conn: &str, _now: Instant) {
+    /// Handle peer disconnection per the full disconnect matrix (RFC §5.2).
+    pub fn disconnect(&mut self, conn: &str, now: Instant) {
         self.peers.remove(conn);
         self.consumer_order.retain(|id| id != conn);
         self.provider_order.retain(|id| id != conn);
         if let Some(focus) = &mut self.focus {
             focus.active_watchers.remove(conn);
         }
+        for s in self.sessions.values_mut() {
+            s.remaining_processors.retain(|id| id != conn);
+        }
 
         let mut affected: Vec<String> = self
             .sessions
             .iter()
             .filter(|(_, s)| {
-                s.provider == conn
+                (s.capture_provider_alive && s.capture_provider == conn)
+                    || s.active_stage.as_deref() == Some(conn)
                     || s.target.as_deref() == Some(conn)
                     || s.pending_offers.iter().any(|c| c == conn)
             })
@@ -785,14 +900,26 @@ impl Core {
             let Some(session) = self.sessions.get(&sid) else {
                 continue;
             };
-            let is_provider = session.provider == conn;
+            let is_active_processor =
+                session.in_post_processing && session.active_stage.as_deref() == Some(conn);
+            let is_capture_provider =
+                session.capture_provider_alive && session.capture_provider == conn;
             let is_target = session.target.as_deref() == Some(conn);
             let is_offered = session.pending_offers.iter().any(|c| c == conn);
             let phase = session.phase;
 
-            if is_provider {
-                match phase {
-                    LifecyclePhase::Starting => {
+            if is_active_processor {
+                let fallback = session
+                    .stage_transcript
+                    .clone()
+                    .expect("stage_transcript present in post-processing");
+                self.advance_pipeline(&sid, fallback, now);
+            } else if is_capture_provider {
+                let in_post = session.in_post_processing;
+                let has_consumer_or_offer =
+                    session.target.is_some() || !session.pending_offers.is_empty();
+                match (phase, in_post) {
+                    (LifecyclePhase::Starting, _) => {
                         let s = self.sessions.remove(&sid).unwrap();
                         if let (Some(target), Some(cmd_id)) = (s.target, s.start_consumer_cmd_id) {
                             self.reply_error(
@@ -805,7 +932,7 @@ impl Core {
                             );
                         }
                     }
-                    LifecyclePhase::Capturing | LifecyclePhase::Processing => {
+                    (LifecyclePhase::Capturing | LifecyclePhase::Processing, false) => {
                         let s = self.sessions.remove(&sid).unwrap();
                         if phase == LifecyclePhase::Capturing {
                             self.notify_active_cleared(&sid, None);
@@ -842,9 +969,34 @@ impl Core {
                             }
                         }
                     }
-                    LifecyclePhase::Delivering => {
+                    (LifecyclePhase::Capturing | LifecyclePhase::Processing, true) => {
+                        if has_consumer_or_offer {
+                            // RFC §5.2: Keep session running so post-processing delivers to Consumer.
+                            if let Some(s) = self.sessions.get_mut(&sid) {
+                                s.capture_provider_alive = false;
+                            }
+                        } else {
+                            let s = self.sessions.remove(&sid).unwrap();
+                            if let Some(proc_id) = s.active_stage {
+                                if self.peers.contains_key(&proc_id) {
+                                    self.emit_provider(
+                                        &proc_id,
+                                        ProviderEvent::Ended {
+                                            session: sid,
+                                            code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                            message: None,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (LifecyclePhase::Delivering, _) => {
                         // RFC §5.2: Keep session in Delivering until offer/delivery resolves
                         // because the Broker already holds the final transcript.
+                        if let Some(s) = self.sessions.get_mut(&sid) {
+                            s.capture_provider_alive = false;
+                        }
                     }
                 }
             } else if is_target {
@@ -856,9 +1008,23 @@ impl Core {
                         if phase == LifecyclePhase::Capturing {
                             self.notify_active_cleared(&sid, None);
                         }
-                        if self.peers.contains_key(&s.provider) {
+                        if s.in_post_processing {
+                            if let Some(proc_id) = &s.active_stage {
+                                if self.peers.contains_key(proc_id) {
+                                    self.emit_provider(
+                                        proc_id,
+                                        ProviderEvent::Ended {
+                                            session: sid.clone(),
+                                            code: ended_codes::CONSUMER_DISCONNECTED.into(),
+                                            message: None,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                        if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                             self.emit_provider(
-                                &s.provider,
+                                &s.capture_provider,
                                 ProviderEvent::Ended {
                                     session: sid,
                                     code: ended_codes::CONSUMER_DISCONNECTED.into(),
@@ -868,12 +1034,13 @@ impl Core {
                         }
                     }
                     LifecyclePhase::Delivering => {
-                        if self.peers.contains_key(&s.provider) {
+                        if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                             self.emit_provider(
-                                &s.provider,
+                                &s.capture_provider,
                                 ProviderEvent::Finished {
                                     session: sid,
                                     applied: false,
+                                    transcript: None,
                                     message: Some("consumer disconnected".into()),
                                 },
                             );
@@ -885,30 +1052,70 @@ impl Core {
                 s.pending_offers.retain(|c| c != conn);
                 if s.pending_offers.is_empty() && s.target.is_none() {
                     s.offer_deadline = None;
-                    let provider = s.provider.clone();
+                    let in_post = s.in_post_processing;
+                    let capture_alive = s.capture_provider_alive;
+                    let capture_provider = s.capture_provider.clone();
+                    let active_stage = s.active_stage.clone();
                     if phase == LifecyclePhase::Delivering {
-                        self.sessions.remove(&sid);
-                        if self.peers.contains_key(&provider) {
+                        let s = self.sessions.remove(&sid).unwrap();
+                        if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                             self.emit_provider(
-                                &provider,
+                                &s.capture_provider,
                                 ProviderEvent::Finished {
                                     session: sid,
                                     applied: false,
+                                    transcript: if s.any_processor_ran {
+                                        s.pending_transcript
+                                    } else {
+                                        None
+                                    },
                                     message: Some("offered consumer disconnected".into()),
                                 },
                             );
                         }
-                    } else if self.peers.contains_key(&provider) {
-                        self.emit_provider(
-                            &provider,
-                            ProviderEvent::TargetUpdated {
-                                session: sid,
-                                captured: false,
-                                target: None,
-                                context: None,
-                                features: Vec::new(),
-                            },
-                        );
+                    } else if in_post && !capture_alive {
+                        self.sessions.remove(&sid);
+                        if let Some(proc_id) = active_stage {
+                            if self.peers.contains_key(&proc_id) {
+                                self.emit_provider(
+                                    &proc_id,
+                                    ProviderEvent::Ended {
+                                        session: sid,
+                                        code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                        message: None,
+                                    },
+                                );
+                            }
+                        }
+                    } else {
+                        if capture_alive && self.peers.contains_key(&capture_provider) {
+                            self.emit_provider(
+                                &capture_provider,
+                                ProviderEvent::TargetUpdated {
+                                    session: sid.clone(),
+                                    captured: false,
+                                    target: None,
+                                    context: None,
+                                    features: Vec::new(),
+                                },
+                            );
+                        }
+                        if in_post {
+                            if let Some(proc_id) = active_stage {
+                                if self.peers.contains_key(&proc_id) {
+                                    self.emit_provider(
+                                        &proc_id,
+                                        ProviderEvent::TargetUpdated {
+                                            session: sid,
+                                            captured: false,
+                                            target: None,
+                                            context: None,
+                                            features: Vec::new(),
+                                        },
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1016,7 +1223,7 @@ impl Core {
                     application,
                     features,
                     ..
-                }) => Ok((minor, features, Some(application), None)),
+                }) => Ok((minor, features, Some(application), None, None)),
                 Ok(_) => Err(CommandParseError::InvalidArgument("expected hello".into())),
                 Err(e) => Err(e),
             },
@@ -1024,15 +1231,22 @@ impl Core {
                 Ok(ProviderRequest::Hello {
                     minor,
                     name,
+                    role: provider_role,
                     features,
                     ..
-                }) => Ok((minor, features, None, Some(name))),
+                }) => Ok((
+                    minor,
+                    features,
+                    None,
+                    Some(name),
+                    Some(provider_role.unwrap_or_default()),
+                )),
                 Ok(_) => Err(CommandParseError::InvalidArgument("expected hello".into())),
                 Err(e) => Err(e),
             },
         };
 
-        let (peer_minor, peer_features, application, provider_name) = match parsed {
+        let (peer_minor, peer_features, application, provider_name, provider_role) = match parsed {
             Ok(v) => v,
             Err(err) => {
                 self.reply_error(conn, cmd.id, err.into_api_error());
@@ -1061,12 +1275,23 @@ impl Core {
         }
 
         let effective_minor = PROTOCOL_MINOR.min(peer_minor);
-        let negotiated: Vec<String> = peer_features
+        // RFC §4.3 & §7.1: Strip capture-only features for processor Providers and strip
+        // `live_transcript_edit` whenever `live_transcript` is not negotiated.
+        let mut negotiated: Vec<String> = peer_features
             .into_iter()
             .filter(|f| {
-                CORE_FEATURES.contains(&f.as_str()) && !self.policy.denied_features.contains(f)
+                let allowed_by_role = match (role, provider_role) {
+                    (Role::Provider, Some(ProviderRole::Processor)) => {
+                        PROCESSING_FEATURES.contains(&f.as_str())
+                    }
+                    _ => CORE_FEATURES.contains(&f.as_str()),
+                };
+                allowed_by_role && !self.policy.denied_features.contains(f)
             })
             .collect();
+        if !negotiated.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT) {
+            negotiated.retain(|f| f != FEATURE_LIVE_TRANSCRIPT_EDIT);
+        }
 
         let peer = self.peers.get_mut(conn).unwrap();
         peer.hello_deadline = None;
@@ -1079,6 +1304,7 @@ impl Core {
             Role::Provider => PeerHandshake::Provider {
                 minor: effective_minor,
                 name: provider_name.unwrap(),
+                role: provider_role.unwrap_or_default(),
                 features: negotiated.clone(),
             },
         });
@@ -1122,6 +1348,9 @@ impl Core {
             ConsumerRequest::Claim { context } => self.consumer_claim(conn, cmd_id, context),
             ConsumerRequest::Context { session, context } => {
                 self.consumer_context(conn, cmd_id, session, context);
+            }
+            ConsumerRequest::LiveTranscriptEdit { session, edit } => {
+                self.consumer_live_transcript_edit(conn, cmd_id, session, edit);
             }
             ConsumerRequest::End { session } => self.consumer_end(conn, cmd_id, session, now),
             ConsumerRequest::Ack {
@@ -1232,12 +1461,15 @@ impl Core {
             return;
         }
 
-        // 6. Provider availability check.
-        let Some((provider_id, provider_name, provider_features)) = self.select_provider() else {
+        // 6. Capture Provider availability check.
+        let Some((provider_id, provider_name, provider_features)) = self.select_capture_provider() else {
             self.reply_error(
                 conn,
                 cmd_id,
-                ApiError::new(error_codes::PROVIDER_UNAVAILABLE, "no provider connected"),
+                ApiError::new(
+                    error_codes::PROVIDER_UNAVAILABLE,
+                    "no capture provider connected",
+                ),
             );
             return;
         };
@@ -1249,7 +1481,7 @@ impl Core {
             Some(app_info)
         };
         let forwarded_context = if active_features.iter().any(|f| f == FEATURE_CONTEXT) {
-            context
+            context.clone()
         } else {
             None
         };
@@ -1259,9 +1491,16 @@ impl Core {
             session_id.clone(),
             Session {
                 id: session_id.clone(),
-                provider: provider_id.clone(),
-                provider_name,
-                provider_features,
+                capture_provider: provider_id.clone(),
+                capture_provider_alive: true,
+                capture_provider_name: provider_name,
+                capture_provider_features: provider_features.clone(),
+                active_stage: Some(provider_id.clone()),
+                active_stage_features: provider_features,
+                in_post_processing: false,
+                any_processor_ran: false,
+                remaining_processors: VecDeque::new(),
+                stage_transcript: None,
                 phase: LifecyclePhase::Starting,
                 target: Some(conn.to_string()),
                 start_consumer_cmd_id: Some(cmd_id),
@@ -1272,6 +1511,10 @@ impl Core {
                 delivery_deadline: None,
                 status: SessionStatus::initial_capturing(),
                 latest_transcript: None,
+                last_revision: 0,
+                latest_live_edit: None,
+                last_edit_revision: 0,
+                latest_context: context,
                 pending_end: None,
                 last_request_id: 0,
                 last_activity: now,
@@ -1358,16 +1601,28 @@ impl Core {
         s.offer_deadline = None;
         s.target = Some(conn.to_string());
 
-        let active_features = intersect_features(&s.provider_features, &consumer_features);
         let is_delivering = s.phase == LifecyclePhase::Delivering;
-        let provider_id = s.provider.clone();
-        let provider_name = s.provider_name.clone();
+        if !is_delivering {
+            s.latest_context = context.clone();
+        }
+        let active_features = intersect_features(&s.capture_provider_features, &consumer_features);
+        let capture_provider_alive = s.capture_provider_alive;
+        let capture_provider_id = s.capture_provider.clone();
+        let capture_provider_name = s.capture_provider_name.clone();
+        let in_post_processing = s.in_post_processing;
+        let active_stage = s.active_stage.clone();
+        let active_stage_features = s.active_stage_features.clone();
         let status = s.status.clone();
-        let latest_transcript = if active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT) {
+        let latest_transcript = if consumer_features
+            .iter()
+            .any(|f| f == FEATURE_LIVE_TRANSCRIPT)
+        {
             s.latest_transcript.clone()
         } else {
             None
         };
+        let last_edit_revision =
+            Self::snapshot_last_edit_revision(s.last_edit_revision, &consumer_features);
         let buffered_transcript = if is_delivering {
             s.delivery_deadline = Some(now + DELIVERY_TIMEOUT);
             s.pending_transcript.take()
@@ -1380,9 +1635,9 @@ impl Core {
         } else {
             Some(app_info)
         };
-        let forwarded_context =
+        let capture_context =
             if !is_delivering && active_features.iter().any(|f| f == FEATURE_CONTEXT) {
-                context
+                context.clone()
             } else {
                 None
             };
@@ -1398,17 +1653,43 @@ impl Core {
             );
         }
 
-        if self.peers.contains_key(&provider_id) {
+        if capture_provider_alive && self.peers.contains_key(&capture_provider_id) {
             self.emit_provider(
-                &provider_id,
+                &capture_provider_id,
                 ProviderEvent::TargetUpdated {
                     session: session.clone(),
                     captured: true,
-                    target: target_meta,
-                    context: forwarded_context,
+                    target: target_meta.clone(),
+                    context: capture_context,
                     features: active_features.clone(),
                 },
             );
+        }
+
+        if in_post_processing {
+            if let Some(proc_id) = active_stage {
+                if self.peers.contains_key(&proc_id) {
+                    let proc_features = Self::processor_active_features(
+                        &active_stage_features,
+                        &consumer_features,
+                    );
+                    let proc_context = if proc_features.iter().any(|f| f == FEATURE_CONTEXT) {
+                        context
+                    } else {
+                        None
+                    };
+                    self.emit_provider(
+                        &proc_id,
+                        ProviderEvent::TargetUpdated {
+                            session: session.clone(),
+                            captured: true,
+                            target: target_meta,
+                            context: proc_context,
+                            features: proc_features,
+                        },
+                    );
+                }
+            }
         }
 
         // RFC §3.5 & §6.2: Enqueue accept ok reply BEFORE buffered transcript event.
@@ -1417,10 +1698,11 @@ impl Core {
             cmd_id,
             &SessionSnapshot {
                 session: session.clone(),
-                provider: provider_name,
+                provider: capture_provider_name,
                 features: active_features,
                 status,
                 latest_transcript,
+                last_edit_revision,
             },
         );
 
@@ -1471,34 +1753,74 @@ impl Core {
             s.offer_deadline = None;
         }
         let phase = s.phase;
-        let provider = s.provider.clone();
+        let in_post = s.in_post_processing;
+        let capture_alive = s.capture_provider_alive;
+        let capture_provider = s.capture_provider.clone();
+        let active_stage = s.active_stage.clone();
 
         self.reply_ok(conn, cmd_id, &EmptyOk {});
 
         if offers_empty {
             if phase == LifecyclePhase::Delivering {
-                self.sessions.remove(&session);
-                if self.peers.contains_key(&provider) {
+                let s = self.sessions.remove(&session).unwrap();
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
                     self.emit_provider(
-                        &provider,
+                        &s.capture_provider,
                         ProviderEvent::Finished {
                             session,
                             applied: false,
+                            transcript: if s.any_processor_ran {
+                                s.pending_transcript
+                            } else {
+                                None
+                            },
                             message: Some("offer declined".into()),
                         },
                     );
                 }
-            } else if self.peers.contains_key(&provider) {
-                self.emit_provider(
-                    &provider,
-                    ProviderEvent::TargetUpdated {
-                        session,
-                        captured: false,
-                        target: None,
-                        context: None,
-                        features: Vec::new(),
-                    },
-                );
+            } else if in_post && !capture_alive {
+                self.sessions.remove(&session);
+                if let Some(proc_id) = active_stage {
+                    if self.peers.contains_key(&proc_id) {
+                        self.emit_provider(
+                            &proc_id,
+                            ProviderEvent::Ended {
+                                session,
+                                code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                message: None,
+                            },
+                        );
+                    }
+                }
+            } else {
+                if capture_alive && self.peers.contains_key(&capture_provider) {
+                    self.emit_provider(
+                        &capture_provider,
+                        ProviderEvent::TargetUpdated {
+                            session: session.clone(),
+                            captured: false,
+                            target: None,
+                            context: None,
+                            features: Vec::new(),
+                        },
+                    );
+                }
+                if in_post {
+                    if let Some(proc_id) = active_stage {
+                        if self.peers.contains_key(&proc_id) {
+                            self.emit_provider(
+                                &proc_id,
+                                ProviderEvent::TargetUpdated {
+                                    session,
+                                    captured: false,
+                                    target: None,
+                                    context: None,
+                                    features: Vec::new(),
+                                },
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1648,16 +1970,24 @@ impl Core {
         let old_pending_end = s.pending_end.take();
         s.vis_pending = None;
         s.vis_flush_at = None;
+        // RFC §6.3: Clear prior live edit and replace stored context while keeping monotonic last_edit_revision.
+        s.latest_live_edit = None;
+        s.latest_context = context.clone();
 
-        let active_features = intersect_features(&s.provider_features, &consumer_features);
-        let provider_id = s.provider.clone();
-        let provider_name = s.provider_name.clone();
+        let active_features = intersect_features(&s.capture_provider_features, &consumer_features);
+        let provider_id = s.capture_provider.clone();
+        let provider_name = s.capture_provider_name.clone();
         let status = s.status.clone();
-        let latest_transcript = if active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT) {
+        let latest_transcript = if consumer_features
+            .iter()
+            .any(|f| f == FEATURE_LIVE_TRANSCRIPT)
+        {
             s.latest_transcript.clone()
         } else {
             None
         };
+        let last_edit_revision =
+            Self::snapshot_last_edit_revision(s.last_edit_revision, &consumer_features);
 
         if let Some(pe) = old_pending_end {
             self.reply_error(
@@ -1687,7 +2017,7 @@ impl Core {
             None
         };
 
-        // RFC §3.5 & §6.3: Drop undelivered prior context BEFORE enqueuing target_updated.
+        // RFC §3.5 & §6.3: Drop undelivered prior context and live_transcript_edit BEFORE enqueuing target_updated.
         self.actions.push(CoreAction::PurgeProviderContext {
             conn: provider_id.clone(),
             session: sid.clone(),
@@ -1712,6 +2042,7 @@ impl Core {
                 features: active_features,
                 status,
                 latest_transcript,
+                last_edit_revision,
             },
         );
     }
@@ -1765,12 +2096,116 @@ impl Core {
             return;
         }
 
-        let provider_id = s.provider.clone();
-        let forward = s.provider_features.iter().any(|f| f == FEATURE_CONTEXT);
+        let s = self.sessions.get_mut(&session).unwrap();
+        // RFC §5.1 & §5.4.6: Store latest_context even if capture_provider did not negotiate "context".
+        s.latest_context = context.clone();
+        let active_stage = s.active_stage.clone();
+        let forward = s
+            .active_stage_features
+            .iter()
+            .any(|f| f == FEATURE_CONTEXT);
 
         self.reply_ok(conn, cmd_id, &EmptyOk {});
         if forward {
-            self.emit_provider(&provider_id, ProviderEvent::Context { session, context });
+            if let Some(stage_id) = active_stage {
+                if self.peers.contains_key(&stage_id) {
+                    self.emit_provider(&stage_id, ProviderEvent::Context { session, context });
+                }
+            }
+        }
+    }
+
+    fn consumer_live_transcript_edit(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        edit: LiveTranscriptEdit,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() != Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session not owned by caller"),
+            );
+            return;
+        }
+        if !self.peer_has_feature(conn, FEATURE_LIVE_TRANSCRIPT_EDIT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "live_transcript_edit feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "live_transcript_edit is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+        if edit.edit_revision <= s.last_edit_revision {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "edit_revision must strictly increase per session",
+                ),
+            );
+            return;
+        }
+        if edit.base_revision > s.last_revision {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "base_revision cannot exceed session last_revision",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.last_edit_revision = edit.edit_revision;
+        s.latest_live_edit = Some(edit.clone());
+        let active_stage = s.active_stage.clone();
+        let forward = s
+            .active_stage_features
+            .iter()
+            .any(|f| f == FEATURE_LIVE_TRANSCRIPT_EDIT);
+
+        // RFC §6.4: Do NOT reset Provider liveness timers.
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+        if forward {
+            if let Some(stage_id) = active_stage {
+                if self.peers.contains_key(&stage_id) {
+                    self.emit_provider(
+                        &stage_id,
+                        ProviderEvent::LiveTranscriptEdit { session, edit },
+                    );
+                }
+            }
         }
     }
 
@@ -1793,7 +2228,10 @@ impl Core {
         }
 
         let consumer_has = self.peer_has_feature(conn, FEATURE_END_INTENT);
-        let provider_has = s.provider_features.iter().any(|f| f == FEATURE_END_INTENT);
+        let provider_has = s
+            .capture_provider_features
+            .iter()
+            .any(|f| f == FEATURE_END_INTENT);
         if !consumer_has || !provider_has {
             self.reply_error(
                 conn,
@@ -1840,7 +2278,7 @@ impl Core {
             request_id,
             deadline: now + END_INTENT_TIMEOUT,
         });
-        let provider_id = s.provider.clone();
+        let provider_id = s.capture_provider.clone();
 
         self.emit_provider(
             &provider_id,
@@ -1889,12 +2327,13 @@ impl Core {
 
         let s = self.sessions.remove(&session).unwrap();
         self.reply_ok(conn, cmd_id, &EmptyOk {});
-        if self.peers.contains_key(&s.provider) {
+        if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
             self.emit_provider(
-                &s.provider,
+                &s.capture_provider,
                 ProviderEvent::Finished {
                     session,
                     applied,
+                    transcript: None,
                     message,
                 },
             );
@@ -1953,12 +2392,27 @@ impl Core {
         if s.phase == LifecyclePhase::Capturing {
             self.notify_active_cleared(&session, None);
         }
-        if self.peers.contains_key(&s.provider) {
+        let ended_code = code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into());
+        if s.in_post_processing {
+            if let Some(proc_id) = &s.active_stage {
+                if self.peers.contains_key(proc_id) {
+                    self.emit_provider(
+                        proc_id,
+                        ProviderEvent::Ended {
+                            session: session.clone(),
+                            code: ended_code.clone(),
+                            message: message.clone(),
+                        },
+                    );
+                }
+            }
+        }
+        if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
             self.emit_provider(
-                &s.provider,
+                &s.capture_provider,
                 ProviderEvent::Ended {
                     session,
-                    code: code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into()),
+                    code: ended_code,
                     message,
                 },
             );
@@ -2013,12 +2467,13 @@ impl Core {
             ProviderRequest::Complete {
                 session,
                 transcript,
-            } => self.provider_complete(conn, cmd_id, session, transcript, now),
+                post_process,
+            } => self.provider_complete(conn, cmd_id, session, transcript, post_process, now),
             ProviderRequest::Cancel {
                 session,
                 code,
                 message,
-            } => self.provider_cancel(conn, cmd_id, session, code, message),
+            } => self.provider_cancel(conn, cmd_id, session, code, message, now),
         }
     }
 
@@ -2027,8 +2482,8 @@ impl Core {
             return;
         };
         let pid = peer.identity.pid;
-        let (provider_name, provider_features) = match peer.provider_info() {
-            Some((n, f)) => (n.to_string(), f.to_vec()),
+        let (provider_name, provider_role, provider_features) = match peer.provider_info() {
+            Some((n, r, f)) => (n.to_string(), r, f.to_vec()),
             None => return,
         };
 
@@ -2037,6 +2492,17 @@ impl Core {
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::NOT_AUTHORIZED, "begin disallowed by policy"),
+            );
+            return;
+        }
+        if provider_role == ProviderRole::Processor {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "processor providers cannot call begin",
+                ),
             );
             return;
         }
@@ -2052,7 +2518,7 @@ impl Core {
             return;
         }
         if let Some(active) = self.sessions.values().find(|s| s.is_capturing_slot()) {
-            if active.provider == conn {
+            if active.capture_provider == conn {
                 self.reply_error(
                     conn,
                     cmd_id,
@@ -2079,9 +2545,16 @@ impl Core {
             session_id.clone(),
             Session {
                 id: session_id.clone(),
-                provider: conn.to_string(),
-                provider_name,
-                provider_features,
+                capture_provider: conn.to_string(),
+                capture_provider_alive: true,
+                capture_provider_name: provider_name,
+                capture_provider_features: provider_features.clone(),
+                active_stage: Some(conn.to_string()),
+                active_stage_features: provider_features,
+                in_post_processing: false,
+                any_processor_ran: false,
+                remaining_processors: VecDeque::new(),
+                stage_transcript: None,
                 phase: LifecyclePhase::Capturing,
                 target: None,
                 start_consumer_cmd_id: None,
@@ -2092,6 +2565,10 @@ impl Core {
                 delivery_deadline: None,
                 status: SessionStatus::initial_capturing(),
                 latest_transcript: None,
+                last_revision: 0,
+                latest_live_edit: None,
+                last_edit_revision: 0,
+                latest_context: None,
                 pending_end: None,
                 last_request_id: 0,
                 last_activity: now,
@@ -2116,9 +2593,9 @@ impl Core {
         let Some(s) = self.sessions.get(session_id) else {
             return;
         };
-        let provider_id = s.provider.clone();
-        let provider_name = s.provider_name.clone();
-        let provider_features = s.provider_features.clone();
+        let provider_id = s.capture_provider.clone();
+        let provider_name = s.capture_provider_name.clone();
+        let provider_features = s.capture_provider_features.clone();
 
         let offered: Vec<(ConnId, Vec<String>)> = match &self.focus {
             Some(focus) => self
@@ -2186,7 +2663,9 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
@@ -2194,13 +2673,13 @@ impl Core {
             );
             return;
         }
-        if s.phase != LifecyclePhase::Starting {
+        if !is_capture || s.phase != LifecyclePhase::Starting {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(
                     error_codes::INVALID_STATE,
-                    "start_result is only valid in Starting phase",
+                    "start_result is only valid for capture provider in Starting phase",
                 ),
             );
             return;
@@ -2230,9 +2709,10 @@ impl Core {
         s.status = SessionStatus::initial_capturing();
         let target = s.target.clone();
         let start_cmd = s.start_consumer_cmd_id.take();
-        let provider_name = s.provider_name.clone();
-        let provider_features = s.provider_features.clone();
+        let provider_name = s.capture_provider_name.clone();
+        let provider_features = s.capture_provider_features.clone();
         let status = s.status.clone();
+        let last_edit_rev = s.last_edit_revision;
 
         if let (Some(target), Some(c_cmd_id)) = (target, start_cmd) {
             let consumer_features = self
@@ -2242,6 +2722,8 @@ impl Core {
                 .map(|(_, f)| f.to_vec())
                 .unwrap_or_default();
             let active_features = intersect_features(&provider_features, &consumer_features);
+            let last_edit_revision =
+                Self::snapshot_last_edit_revision(last_edit_rev, &consumer_features);
             self.reply_ok(
                 &target,
                 c_cmd_id,
@@ -2251,6 +2733,7 @@ impl Core {
                     features: active_features,
                     status,
                     latest_transcript: None,
+                    last_edit_revision,
                 },
             );
         } else {
@@ -2275,11 +2758,29 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        let is_processor = self
+            .peers
+            .get(conn)
+            .and_then(Peer::provider_role)
+            == Some(ProviderRole::Processor);
+        if is_processor || s.in_post_processing {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "visualization is capture-only and invalid during post-processing",
+                ),
             );
             return;
         }
@@ -2372,11 +2873,24 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !is_active {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller is not the active stage for this session",
+                ),
             );
             return;
         }
@@ -2405,16 +2919,27 @@ impl Core {
             );
             return;
         }
-        if s.latest_transcript
-            .as_ref()
-            .is_some_and(|prev| transcript.revision <= prev.revision)
-        {
+        if transcript.revision <= s.last_revision {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(
                     error_codes::INVALID_ARGUMENT,
                     "live_transcript revision must strictly increase",
+                ),
+            );
+            return;
+        }
+        if transcript
+            .acked_edit_revision
+            .is_some_and(|r| r > s.last_edit_revision)
+        {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "acked_edit_revision cannot exceed session last_edit_revision",
                 ),
             );
             return;
@@ -2428,6 +2953,7 @@ impl Core {
         } else {
             None
         };
+        s.last_revision = transcript.revision;
         s.latest_transcript = Some(transcript.clone());
         let target = s.target.clone();
 
@@ -2471,11 +2997,24 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !is_active {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller is not the active stage for this session",
+                ),
             );
             return;
         }
@@ -2561,11 +3100,24 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !is_active {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller is not the active stage for this session",
+                ),
             );
             return;
         }
@@ -2621,11 +3173,29 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        let is_processor = self
+            .peers
+            .get(conn)
+            .and_then(Peer::provider_role)
+            == Some(ProviderRole::Processor);
+        if is_processor || s.in_post_processing {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "resolve_end is capture-only and invalid during post-processing",
+                ),
             );
             return;
         }
@@ -2758,6 +3328,7 @@ impl Core {
         cmd_id: u32,
         session: String,
         transcript: Transcript,
+        post_process: Option<bool>,
         now: Instant,
     ) {
         let Some(s) = self.sessions.get(&session) else {
@@ -2768,11 +3339,24 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !is_active {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller is not the active stage for this session",
+                ),
             );
             return;
         }
@@ -2790,61 +3374,217 @@ impl Core {
             );
             return;
         }
+        if transcript
+            .acked_edit_revision
+            .is_some_and(|r| r > s.last_edit_revision)
+        {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "acked_edit_revision cannot exceed session last_edit_revision",
+                ),
+            );
+            return;
+        }
 
-        let s = self.sessions.get_mut(&session).unwrap();
-        let was_capturing = s.phase == LifecyclePhase::Capturing;
-        let auto_end = s.pending_end.take();
-        s.vis_pending = None;
-        s.vis_flush_at = None;
-        s.status.stalled = false;
-        s.status.phase = SessionPhase::Processing;
-        let target = s.target.clone();
-        let has_offers = !s.pending_offers.is_empty();
+        let (was_capturing, in_post_processing, auto_end, target) = {
+            let s = self.sessions.get_mut(&session).unwrap();
+            let was_capturing = s.phase == LifecyclePhase::Capturing;
+            let in_post = s.in_post_processing;
+            let auto_end = s.pending_end.take();
+            s.vis_pending = None;
+            s.vis_flush_at = None;
+            s.status.stalled = false;
+            s.status.phase = SessionPhase::Processing;
+            (was_capturing, in_post, auto_end, s.target.clone())
+        };
 
-        // RFC §3.5: Reply ok to Provider before any resulting Provider event (such as finished).
+        // RFC §3.5: Reply ok to caller BEFORE any resulting events on caller's connection.
         self.reply_ok(conn, cmd_id, &EmptyOk {});
 
+        if let (Some(target_ref), Some(pe)) = (&target, auto_end) {
+            // RFC §6.4: auto-accept reply MUST precede any subsequent status or transcript event.
+            self.reply_ok(
+                target_ref,
+                pe.consumer_cmd_id,
+                &EndReply {
+                    accepted: true,
+                    code: None,
+                    message: None,
+                },
+            );
+        }
         if was_capturing {
-            if let (Some(target_ref), Some(pe)) = (&target, auto_end) {
-                // RFC §6.4: auto-accept reply MUST precede transcript event.
-                self.reply_ok(
-                    target_ref,
-                    pe.consumer_cmd_id,
-                    &EndReply {
-                        accepted: true,
-                        code: None,
-                        message: None,
-                    },
-                );
-            }
             self.notify_active_cleared(&session, None);
         }
 
-        if let Some(target) = target {
-            let s = self.sessions.get_mut(&session).unwrap();
+        // RFC §7.4: Populate processor chain on capture completion unless post_process == false
+        // or empty submit-only transcript.
+        if !in_post_processing && post_process != Some(false) && !transcript.text.is_empty() {
+            let processors = self.connected_processors();
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.remaining_processors = processors;
+            }
+        }
+
+        self.advance_pipeline(&session, transcript, now);
+    }
+
+    /// Dispatch `transcript` to the next live `"processor"` stage in `remaining_processors`,
+    /// or perform final delivery / uncaptured completion when no more processors remain (RFC §7.4, §7.5).
+    fn advance_pipeline(&mut self, session_id: &str, transcript: Transcript, now: Instant) {
+        let next_proc = loop {
+            let candidate = self
+                .sessions
+                .get_mut(session_id)
+                .and_then(|s| s.remaining_processors.pop_front());
+            let Some(proc_id) = candidate else {
+                break None;
+            };
+            if let Some((_, ProviderRole::Processor, feats)) =
+                self.peers.get(&proc_id).and_then(Peer::provider_info)
+            {
+                break Some((proc_id, feats.to_vec()));
+            }
+        };
+
+        if let Some((proc_id, proc_peer_features)) = next_proc {
+            let formatting_status = SessionStatus {
+                phase: SessionPhase::Processing,
+                state: status_states::OK.into(),
+                stalled: false,
+                code: Some(status_codes::FORMATTING.into()),
+                retry_after_ms: None,
+                message: None,
+            };
+
+            let (target, last_revision, latest_context, latest_live_edit) = {
+                let s = self.sessions.get_mut(session_id).unwrap();
+                s.phase = LifecyclePhase::Processing;
+                s.in_post_processing = true;
+                s.any_processor_ran = true;
+                s.active_stage = Some(proc_id.clone());
+                s.active_stage_features = proc_peer_features.clone();
+                s.stage_transcript = Some(transcript.clone());
+                s.last_activity = now;
+                s.vis_pending = None;
+                s.vis_flush_at = None;
+                s.status = formatting_status.clone();
+                (
+                    s.target.clone(),
+                    s.last_revision,
+                    s.latest_context.clone(),
+                    s.latest_live_edit.clone(),
+                )
+            };
+
+            if let Some(target_conn) = &target {
+                self.emit_consumer(
+                    target_conn,
+                    ConsumerEvent::Status {
+                        session: session_id.to_string(),
+                        status: formatting_status,
+                    },
+                );
+            }
+
+            let (captured, target_meta, context_for_proc, edit_for_proc, proc_features) =
+                if let Some(target_conn) = &target {
+                    let (app_info, consumer_features) = self
+                        .peers
+                        .get(target_conn)
+                        .and_then(Peer::consumer_info)
+                        .map(|(a, f)| (Some(a.clone()), f.to_vec()))
+                        .unwrap_or((None, Vec::new()));
+                    let feats =
+                        Self::processor_active_features(&proc_peer_features, &consumer_features);
+                    let target_meta = if self.policy.omit_target {
+                        None
+                    } else {
+                        app_info
+                    };
+                    let ctx = if feats.iter().any(|f| f == FEATURE_CONTEXT) {
+                        latest_context
+                    } else {
+                        None
+                    };
+                    let edit = if feats.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT_EDIT) {
+                        latest_live_edit
+                    } else {
+                        None
+                    };
+                    (true, target_meta, ctx, edit, feats)
+                } else {
+                    (false, None, None, None, Vec::new())
+                };
+
+            self.emit_provider(
+                &proc_id,
+                ProviderEvent::ProcessSession {
+                    session: session_id.to_string(),
+                    transcript,
+                    last_revision,
+                    captured,
+                    target: target_meta,
+                    context: context_for_proc,
+                    latest_edit: edit_for_proc,
+                    features: proc_features,
+                },
+            );
+            return;
+        }
+
+        let (target, has_offers) = {
+            let s = self.sessions.get(session_id).unwrap();
+            (s.target.clone(), !s.pending_offers.is_empty())
+        };
+
+        if let Some(target_conn) = target {
+            let s = self.sessions.get_mut(session_id).unwrap();
             s.phase = LifecyclePhase::Delivering;
+            s.in_post_processing = false;
+            s.active_stage = None;
+            s.active_stage_features.clear();
+            s.stage_transcript = None;
+            s.status.stalled = false;
+            s.status.phase = SessionPhase::Processing;
             s.delivery_deadline = Some(now + DELIVERY_TIMEOUT);
             self.emit_consumer(
-                &target,
+                &target_conn,
                 ConsumerEvent::Transcript {
-                    session,
+                    session: session_id.to_string(),
                     transcript,
                 },
             );
         } else if has_offers {
-            let s = self.sessions.get_mut(&session).unwrap();
+            let s = self.sessions.get_mut(session_id).unwrap();
             s.phase = LifecyclePhase::Delivering;
+            s.in_post_processing = false;
+            s.active_stage = None;
+            s.active_stage_features.clear();
+            s.stage_transcript = None;
+            s.status.stalled = false;
+            s.status.phase = SessionPhase::Processing;
             s.pending_transcript = Some(transcript);
         } else {
-            self.sessions.remove(&session);
-            self.emit_provider(
-                conn,
-                ProviderEvent::Finished {
-                    session,
-                    applied: false,
-                    message: Some("no captured consumer".into()),
-                },
-            );
+            let s = self.sessions.remove(session_id).unwrap();
+            if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                self.emit_provider(
+                    &s.capture_provider,
+                    ProviderEvent::Finished {
+                        session: session_id.to_string(),
+                        applied: false,
+                        transcript: if s.any_processor_ran {
+                            Some(transcript)
+                        } else {
+                            None
+                        },
+                        message: None,
+                    },
+                );
+            }
         }
     }
 
@@ -2855,6 +3595,7 @@ impl Core {
         session: String,
         code: Option<String>,
         message: Option<String>,
+        now: Instant,
     ) {
         let Some(s) = self.sessions.get(&session) else {
             self.reply_error(
@@ -2864,11 +3605,24 @@ impl Core {
             );
             return;
         };
-        if s.provider != conn {
+        let is_capture = s.capture_provider_alive && s.capture_provider == conn;
+        let is_active = s.active_stage.as_deref() == Some(conn);
+        if !is_capture && !is_active {
             self.reply_error(
                 conn,
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !is_active {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller is not the active stage for this session",
+                ),
             );
             return;
         }
@@ -2887,6 +3641,58 @@ impl Core {
             return;
         }
 
+        let ended_code = code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into());
+        if s.in_post_processing {
+            let is_semantic_abort = matches!(
+                ended_code.as_str(),
+                ended_codes::USER_CANCELLED | ended_codes::NO_SPEECH
+            );
+            self.reply_ok(conn, cmd_id, &EmptyOk {});
+            if is_semantic_abort {
+                let s = self.sessions.remove(&session).unwrap();
+                if let Some(target) = s.target {
+                    self.emit_consumer(
+                        &target,
+                        ConsumerEvent::Ended {
+                            session: session.clone(),
+                            code: ended_code.clone(),
+                            message: message.clone(),
+                        },
+                    );
+                } else {
+                    for offered in s.pending_offers {
+                        self.emit_consumer(
+                            &offered,
+                            ConsumerEvent::Ended {
+                                session: session.clone(),
+                                code: ended_code.clone(),
+                                message: message.clone(),
+                            },
+                        );
+                    }
+                }
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                    self.emit_provider(
+                        &s.capture_provider,
+                        ProviderEvent::Ended {
+                            session,
+                            code: ended_code,
+                            message,
+                        },
+                    );
+                }
+            } else {
+                // RFC §7.4 & §7.5: Non-semantic processor cancel falls back to stage_transcript.
+                let fallback = self
+                    .sessions
+                    .get(&session)
+                    .and_then(|s| s.stage_transcript.clone())
+                    .expect("stage_transcript present in post-processing");
+                self.advance_pipeline(&session, fallback, now);
+            }
+            return;
+        }
+
         let s = self.sessions.remove(&session).unwrap();
         self.reply_ok(conn, cmd_id, &EmptyOk {});
 
@@ -2894,7 +3700,6 @@ impl Core {
             self.notify_active_cleared(&session, None);
         }
 
-        let ended_code = code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into());
         if let Some(target) = s.target {
             if let Some(pe) = s.pending_end {
                 self.reply_error(
@@ -2940,12 +3745,53 @@ impl Core {
             .is_some_and(|p| p.has_feature(feature))
     }
 
-    fn select_provider(&self) -> Option<(ConnId, String, Vec<String>)> {
+    fn select_capture_provider(&self) -> Option<(ConnId, String, Vec<String>)> {
         self.provider_order.iter().find_map(|pid| {
             let peer = self.peers.get(pid)?;
-            let (name, feats) = peer.provider_info()?;
+            let (name, role, feats) = peer.provider_info()?;
+            if role != ProviderRole::Capture {
+                return None;
+            }
             Some((pid.clone(), name.to_string(), feats.to_vec()))
         })
+    }
+
+    fn connected_processors(&self) -> VecDeque<ConnId> {
+        self.provider_order
+            .iter()
+            .filter(|pid| {
+                self.peers
+                    .get(pid.as_str())
+                    .and_then(Peer::provider_role)
+                    == Some(ProviderRole::Processor)
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn processor_active_features(
+        proc_features: &[String],
+        consumer_features: &[String],
+    ) -> Vec<String> {
+        intersect_features(proc_features, consumer_features)
+            .into_iter()
+            .filter(|f| PROCESSING_FEATURES.contains(&f.as_str()))
+            .collect()
+    }
+
+    fn snapshot_last_edit_revision(
+        last_edit_revision: u64,
+        consumer_features: &[String],
+    ) -> Option<u64> {
+        if last_edit_revision > 0
+            || consumer_features
+                .iter()
+                .any(|f| f == FEATURE_LIVE_TRANSCRIPT_EDIT)
+        {
+            Some(last_edit_revision)
+        } else {
+            None
+        }
     }
 
     /// Find the unique external capturing session for `caller_instance` (RFC §6.3):

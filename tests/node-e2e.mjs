@@ -10,6 +10,7 @@ import {
   CORE_FEATURES,
   Consumer,
   DictationApiError,
+  PROCESSING_FEATURES,
   PROTOCOL_MINOR,
   Provider,
   isDictationApiError,
@@ -223,6 +224,7 @@ try {
     features: [...CORE_FEATURES],
   });
   connections.push(p);
+  assert.equal(p.role, 'capture');
   assert.equal(p.protocolMinor, PROTOCOL_MINOR);
   for (const feat of CORE_FEATURES) {
     assert.equal(p.hasFeature(feat), true, `provider missing feature ${feat}`);
@@ -249,10 +251,31 @@ try {
     assert.equal(offer1.session, session1);
     assert.equal(offer1.provider, 'Node dictation provider');
 
-    const snap1 = await b.accept(session1, {
-      field_kind: 'chat',
+    const initialContext = {
+      field_kind: 'comment',
+      language: 'markdown',
+      location: 'Thread: dictation',
+      title: 'DDP 0.1 Protocol Revision',
+      summary: 'Structured context and live transcript edits.',
       before_cursor: 'Hello ',
-    });
+      selected: '',
+      after_cursor: '',
+      items: [
+        {
+          kind: 'conversation_turn',
+          role: 'assistant',
+          text: 'The Broker enforces at most one capturing session at a time.',
+        },
+        {
+          kind: 'quoted_excerpt',
+          role: 'assistant',
+          label: 'Quoted passage',
+          text: 'at most one capturing session at a time',
+        },
+      ],
+      vocabulary: ['DictationContext', 'LiveTranscriptEdit'],
+    };
+    const snap1 = await b.accept(session1, initialContext);
     assert.equal(snap1.session, session1);
     assert.equal(snap1.status.phase, 'capturing');
     assert.equal(snap1.status.stalled, false);
@@ -262,8 +285,11 @@ try {
     assert.equal(ready1.captured, true);
     assert.equal(ready1.target?.id, 'node-b');
     assert.equal('process_id' in (ready1.target ?? {}), false);
-    assert.equal(ready1.context?.field_kind, 'chat');
+    assert.equal(ready1.context?.field_kind, 'comment');
+    assert.equal(ready1.context?.title, 'DDP 0.1 Protocol Revision');
+    assert.equal(ready1.context?.summary, 'Structured context and live transcript edits.');
     assert.equal(ready1.context?.before_cursor, 'Hello ');
+    assert.deepEqual(ready1.context?.items, initialContext.items);
 
     await p.visualization(session1, { level: 0.8, bands: [0.2, 0.8] });
     const visEv = await b.nextEvent(3000);
@@ -284,6 +310,35 @@ try {
       tentative: 'live',
     });
 
+    await b.liveTranscriptEdit(session1, {
+      edit_revision: 1,
+      base_revision: 1,
+      text: 'node edited',
+    });
+    const editEv = await p.nextEvent(3000);
+    assert.equal(editEv?.event, 'live_transcript_edit');
+    assert.equal(editEv.session, session1);
+    assert.deepEqual(editEv.edit, {
+      edit_revision: 1,
+      base_revision: 1,
+      text: 'node edited',
+    });
+
+    await p.liveTranscript(session1, {
+      revision: 2,
+      stable: 'node edited ',
+      tentative: 'live',
+      acked_edit_revision: 1,
+    });
+    const liveAckEv = await b.nextEvent(3000);
+    assert.equal(liveAckEv?.event, 'live_transcript');
+    assert.deepEqual(liveAckEv.transcript, {
+      revision: 2,
+      stable: 'node edited ',
+      tentative: 'live',
+      acked_edit_revision: 1,
+    });
+
     await p.status(session1, {
       phase: 'capturing',
       state: 'degraded',
@@ -301,13 +356,25 @@ try {
 
     await b.context(session1, {
       field_kind: 'code',
+      language: 'typescript',
       location: 'main.ts',
+      title: 'Node bindings',
+      summary: 'Updating consumer and provider helpers.',
+      items: [
+        {
+          kind: 'reference',
+          label: 'Method',
+          text: 'liveTranscriptEdit',
+        },
+      ],
       vocabulary: ['DDP'],
     });
     const ctxEv = await p.nextEvent(3000);
     assert.equal(ctxEv?.event, 'context');
     assert.equal(ctxEv.session, session1);
     assert.equal(ctxEv.context?.field_kind, 'code');
+    assert.equal(ctxEv.context?.title, 'Node bindings');
+    assert.equal(ctxEv.context?.items?.length, 1);
     assert.deepEqual(ctxEv.context?.vocabulary, ['DDP']);
 
     await b.context(session1, null);
@@ -325,10 +392,18 @@ try {
     const endReply = await endPromise;
     assert.equal(endReply.accepted, true);
 
-    await p.complete(session1, { text: 'node native binding', submit: true });
+    await p.complete(session1, {
+      text: 'node edited native binding',
+      submit: true,
+      acked_edit_revision: 1,
+    });
     const txEv = await b.nextEvent(3000);
     assert.equal(txEv?.event, 'transcript');
-    assert.deepEqual(txEv.transcript, { text: 'node native binding', submit: true });
+    assert.deepEqual(txEv.transcript, {
+      text: 'node edited native binding',
+      submit: true,
+      acked_edit_revision: 1,
+    });
 
     await b.ack(session1, true);
     const finEv = await p.nextEvent(3000);
@@ -399,8 +474,156 @@ try {
     assert.equal(pEnded?.event, 'ended');
     assert.equal(pEnded.session, session2);
     assert.equal(pEnded.code, 'user_cancelled');
+
+    // Flow 3: Separate Provider.connectProcessor(...) post-processing stage and postProcess: false opt-out.
+    const processor = await Provider.connectProcessor('Node LLM processor', {
+      endpoint,
+      features: [...PROCESSING_FEATURES],
+    });
+    connections.push(processor);
+    assert.equal(processor.role, 'processor');
+    assert.equal(processor.protocolMinor, PROTOCOL_MINOR);
+    for (const feat of PROCESSING_FEATURES) {
+      assert.equal(processor.hasFeature(feat), true, `processor missing feature ${feat}`);
+    }
+    assert.equal(processor.hasFeature('visualization'), false);
+    assert.equal(processor.hasFeature('end_intent'), false);
+
+    const session3 = await p.begin();
+    const offer3 = await b.nextEvent(3000);
+    assert.equal(offer3?.event, 'offer');
+    assert.equal(offer3.session, session3);
+
+    const procContext = {
+      field_kind: 'comment',
+      title: 'DDP 0.1 Processor Stage',
+      summary: 'Refine raw ASR output using structured context and user edits.',
+      items: [
+        {
+          kind: 'conversation_turn',
+          role: 'assistant',
+          text: 'Processors refine transcripts in Processing.',
+        },
+        {
+          kind: 'quoted_excerpt',
+          role: 'assistant',
+          label: 'Quoted passage',
+          text: 'refine transcripts',
+        },
+      ],
+    };
+    const snap3 = await b.accept(session3, procContext);
+    assert.equal(snap3.session, session3);
+
+    const target3 = await p.nextEvent(3000);
+    assert.equal(target3?.event, 'target_updated');
+    assert.equal(target3.captured, true);
+
+    await p.liveTranscript(session3, {
+      revision: 1,
+      stable: 'raw ',
+      tentative: 'rfc draft',
+    });
+    const live3 = await b.nextEvent(3000);
+    assert.equal(live3?.event, 'live_transcript');
+    assert.equal(live3.transcript.revision, 1);
+
+    await b.liveTranscriptEdit(session3, {
+      edit_revision: 1,
+      base_revision: 1,
+      text: 'raw RFC-Draft',
+    });
+    const pEdit3 = await p.nextEvent(3000);
+    assert.equal(pEdit3?.event, 'live_transcript_edit');
+    assert.equal(pEdit3.edit.edit_revision, 1);
+
+    await p.complete(session3, { text: 'raw rfc draft', submit: false });
+
+    const procStatusEv = await b.nextEvent(3000);
+    assert.equal(procStatusEv?.event, 'status');
+    assert.equal(procStatusEv.session, session3);
+    assert.equal(procStatusEv.status.phase, 'processing');
+    assert.equal(procStatusEv.status.state, 'ok');
+    assert.equal(procStatusEv.status.stalled, false);
+    assert.equal(procStatusEv.status.code, 'formatting');
+
+    const procEv = await processor.nextEvent(3000);
+    assert.equal(procEv?.event, 'process_session');
+    assert.equal(procEv.session, session3);
+    assert.deepEqual(procEv.transcript, { text: 'raw rfc draft', submit: false });
+    assert.equal(procEv.last_revision, 1);
+    assert.equal(procEv.captured, true);
+    assert.equal(procEv.target?.id, 'node-b');
+    assert.equal(procEv.context?.title, 'DDP 0.1 Processor Stage');
+    assert.deepEqual(procEv.context?.items, procContext.items);
+    assert.deepEqual(procEv.latest_edit, {
+      edit_revision: 1,
+      base_revision: 1,
+      text: 'raw RFC-Draft',
+    });
+    for (const feat of PROCESSING_FEATURES) {
+      assert.equal(procEv.features.includes(feat), true);
+    }
+
+    await processor.liveTranscript(session3, {
+      revision: procEv.last_revision + 1,
+      stable: 'Refined RFC-Draft',
+      tentative: '.',
+      acked_edit_revision: 1,
+    });
+    const procLiveEv = await b.nextEvent(3000);
+    assert.equal(procLiveEv?.event, 'live_transcript');
+    assert.deepEqual(procLiveEv.transcript, {
+      revision: 2,
+      stable: 'Refined RFC-Draft',
+      tentative: '.',
+      acked_edit_revision: 1,
+    });
+
+    await processor.complete(session3, {
+      text: 'Refined RFC-Draft.',
+      submit: true,
+      acked_edit_revision: 1,
+    });
+    const procTxEv = await b.nextEvent(3000);
+    assert.equal(procTxEv?.event, 'transcript');
+    assert.deepEqual(procTxEv.transcript, {
+      text: 'Refined RFC-Draft.',
+      submit: true,
+      acked_edit_revision: 1,
+    });
+
+    await b.ack(session3, true);
+    const procFinEv = await p.nextEvent(3000);
+    assert.equal(procFinEv?.event, 'finished');
+    assert.equal(procFinEv.session, session3);
+    assert.equal(procFinEv.applied, true);
+
+    // Verify complete(..., { postProcess: false }) bypasses connected processor stages.
+    const start4Promise = b.start();
+    const start4Ev = await p.nextEvent(3000);
+    assert.equal(start4Ev?.event, 'start_session');
+    await p.startResult(start4Ev.session, true);
+    const snap4 = await start4Promise;
+    assert.equal(snap4.session, start4Ev.session);
+
+    await p.complete(
+      snap4.session,
+      { text: 'already polished', submit: false },
+      { postProcess: false },
+    );
+    const tx4 = await b.nextEvent(3000);
+    assert.equal(tx4?.event, 'transcript');
+    assert.deepEqual(tx4.transcript, { text: 'already polished', submit: false });
+
+    await b.ack(snap4.session, true);
+    const fin4 = await p.nextEvent(3000);
+    assert.equal(fin4?.event, 'finished');
+    assert.equal(fin4.session, snap4.session);
+    assert.equal(fin4.applied, true);
+    assert.equal(await processor.nextEvent(50), null);
   } else {
-    // Windows: test uncaptured Provider session lifecycle when Unix control socket is absent.
+    // Windows: test uncaptured Provider session lifecycle and processor handshake when Unix control socket is absent.
     const session = await p.begin();
     const targetEv = await p.nextEvent(3000);
     assert.equal(targetEv?.event, 'target_updated');
@@ -408,6 +631,16 @@ try {
     await p.status(session, { phase: 'capturing', state: 'ok' });
     await p.heartbeat(session);
     await p.cancel(session, 'user_cancelled');
+
+    const processor = await Provider.connectProcessor('Node LLM processor', {
+      endpoint,
+      features: [...PROCESSING_FEATURES],
+    });
+    connections.push(processor);
+    assert.equal(processor.role, 'processor');
+    for (const feat of PROCESSING_FEATURES) {
+      assert.equal(processor.hasFeature(feat), true);
+    }
   }
 
   console.log('Node/Electron Node-API DDP 0.1 E2E passed');

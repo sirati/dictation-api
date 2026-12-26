@@ -40,6 +40,17 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  DictationConnection *processor = dictation_processor_connect(
+      "Compiled C processor", "[\"live_transcript\",\"live_transcript_edit\",\"context\"]",
+      argv[1], &error);
+  if (!processor) {
+    fprintf(stderr, "processor connect failed: %s\n", error ? error : "(null)");
+    dictation_close(provider);
+    dictation_close(consumer);
+    dictation_string_free(error);
+    return 1;
+  }
+
   int ok = 1;
   char *begin_reply = dictation_request(provider, "{\"op\":\"begin\"}", &error);
   char session[129];
@@ -78,6 +89,7 @@ int main(int argc, char **argv) {
     error = NULL;
   }
 
+  dictation_close(processor);
   dictation_close(provider);
   dictation_close(consumer);
   return ok ? 0 : 1;

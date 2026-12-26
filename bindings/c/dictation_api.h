@@ -59,7 +59,7 @@ struct DictationConnection *dictation_consumer_connect(const struct DictationApp
                                                        char **error);
 
 /**
- * Connect to the Provider endpoint and complete the DDP 0.1 `hello` handshake.
+ * Connect to the Provider endpoint (`role: "capture"`) and complete the DDP 0.1 `hello` handshake.
  * `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
  * A null `endpoint` selects the default discovery path.
  *
@@ -72,6 +72,22 @@ struct DictationConnection *dictation_provider_connect(const char *name,
                                                        const char *features_json,
                                                        const char *endpoint,
                                                        char **error);
+
+/**
+ * Connect to the Provider endpoint with `role: "processor"` and complete the DDP 0.1 `hello`
+ * handshake for a transcript post-processing stage.
+ * `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
+ * A null `endpoint` selects the default discovery path.
+ *
+ * # Safety
+ * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
+ */
+struct DictationConnection *dictation_processor_connect(const char *name,
+                                                        const char *features_json,
+                                                        const char *endpoint,
+                                                        char **error);
 
 /**
  * Send a DDP 0.1 command payload encoded as a JSON object (with `"op"`, without `"id"`).

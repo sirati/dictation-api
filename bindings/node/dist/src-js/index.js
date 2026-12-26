@@ -6,7 +6,13 @@ export const PROTOCOL_MINOR = 1;
 export const CORE_FEATURES = [
     'visualization',
     'live_transcript',
+    'live_transcript_edit',
     'end_intent',
+    'context',
+];
+export const PROCESSING_FEATURES = [
+    'live_transcript',
+    'live_transcript_edit',
     'context',
 ];
 const API_ERROR_PREFIX = 'DDP_API_ERROR:';
@@ -24,8 +30,10 @@ const CONSUMER_EVENT_NAMES = new Set([
 ]);
 const PROVIDER_EVENT_NAMES = new Set([
     'start_session',
+    'process_session',
     'target_updated',
     'context',
+    'live_transcript_edit',
     'end_requested',
     'finished',
     'ended',
@@ -214,6 +222,9 @@ export class Consumer extends Connection {
     async context(session, context) {
         await this.request({ op: 'context', session, context: context ?? null });
     }
+    async liveTranscriptEdit(session, edit) {
+        await this.request({ op: 'live_transcript_edit', session, edit });
+    }
     async end(session) {
         return this.request({ op: 'end', session });
     }
@@ -276,10 +287,12 @@ export class Consumer extends Connection {
 }
 /** High-level DDP 0.1 Provider client (performs `hello` on `connect`). */
 export class Provider extends Connection {
+    role;
     _protocolMinor = 0;
     _features = [];
     constructor(options) {
         super('provider', options);
+        this.role = options?.role ?? 'capture';
     }
     get protocolMinor() {
         return this._protocolMinor;
@@ -296,6 +309,9 @@ export class Provider extends Connection {
                 minor: PROTOCOL_MINOR,
                 name,
             };
+            if (options?.role !== undefined) {
+                req.role = options.role;
+            }
             if (options?.features && options.features.length > 0) {
                 req.features = [...options.features];
             }
@@ -311,6 +327,9 @@ export class Provider extends Connection {
             provider.close();
             throw err;
         }
+    }
+    static async connectProcessor(name, options) {
+        return Provider.connect(name, { ...options, role: 'processor' });
     }
     hasFeature(feature) {
         return this._features.includes(feature);
@@ -353,8 +372,12 @@ export class Provider extends Connection {
         }
         await this.request(req);
     }
-    async complete(session, transcript) {
-        await this.request({ op: 'complete', session, transcript });
+    async complete(session, transcript, options) {
+        const req = { op: 'complete', session, transcript };
+        if (typeof options?.postProcess === 'boolean') {
+            req.post_process = options.postProcess;
+        }
+        await this.request(req);
     }
     async cancel(session, code, message) {
         const req = { op: 'cancel', session };

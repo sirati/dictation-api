@@ -37,6 +37,12 @@ pub const MAX_VISUALIZATION_HZ: u32 = 30;
 /// Maximum UTF-8 octet length per `ContextText` field in `DictationContext`.
 pub const MAX_CONTEXT_TEXT_BYTES: usize = 4096;
 
+/// Maximum number of `ContextItem` entries in `DictationContext.items`.
+pub const MAX_CONTEXT_ITEMS: usize = 32;
+
+/// Maximum combined UTF-8 octet length across all text fields in a `DictationContext`.
+pub const MAX_CONTEXT_TOTAL_BYTES: usize = 65_536;
+
 /// Maximum number of unique entries in `DictationContext.vocabulary`.
 pub const MAX_CONTEXT_VOCABULARY: usize = 128;
 
@@ -61,7 +67,7 @@ pub const MAX_EXTENSION_ID_BYTES: usize = 128;
 /// Maximum UTF-8 octet length of an endpoint path in `Endpoint`.
 pub const MAX_ENDPOINT_PATH_BYTES: usize = 4096;
 
-/// Maximum exact IEEE 754 binary64 integer (`2^53 - 1`, RFC §2.3 `PositiveSafeInt`).
+/// Maximum exact IEEE 754 binary64 integer (`2^53 - 1`, RFC §2.3 `PositiveSafeInt` / `NonNegativeSafeInt`).
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 
 // Normative timeouts in milliseconds (RFC §8.3)
@@ -90,14 +96,23 @@ pub const FOCUS_QUERY_WINDOW: Duration = Duration::from_millis(FOCUS_QUERY_WINDO
 
 pub const FEATURE_VISUALIZATION: &str = "visualization";
 pub const FEATURE_LIVE_TRANSCRIPT: &str = "live_transcript";
+pub const FEATURE_LIVE_TRANSCRIPT_EDIT: &str = "live_transcript_edit";
 pub const FEATURE_END_INTENT: &str = "end_intent";
 pub const FEATURE_CONTEXT: &str = "context";
 
 /// All DDP 0.1 core optional features.
-pub const CORE_FEATURES: [&str; 4] = [
+pub const CORE_FEATURES: &[&str] = &[
     FEATURE_VISUALIZATION,
     FEATURE_LIVE_TRANSCRIPT,
+    FEATURE_LIVE_TRANSCRIPT_EDIT,
     FEATURE_END_INTENT,
+    FEATURE_CONTEXT,
+];
+
+/// Core optional features permitted for `Processing` / `"processor"` Provider stages (RFC §4.3).
+pub const PROCESSING_FEATURES: &[&str] = &[
+    FEATURE_LIVE_TRANSCRIPT,
+    FEATURE_LIVE_TRANSCRIPT_EDIT,
     FEATURE_CONTEXT,
 ];
 
@@ -172,6 +187,16 @@ pub mod field_kinds {
     pub const TERMINAL: &str = "terminal";
     pub const SEARCH: &str = "search";
     pub const PROMPT: &str = "prompt";
+    pub const COMMENT: &str = "comment";
+}
+
+/// Standard `ContextItem.kind` values (RFC §5.4.5).
+pub mod context_item_kinds {
+    pub const SURROUNDING_BEFORE: &str = "surrounding_before";
+    pub const SURROUNDING_AFTER: &str = "surrounding_after";
+    pub const CONVERSATION_TURN: &str = "conversation_turn";
+    pub const QUOTED_EXCERPT: &str = "quoted_excerpt";
+    pub const REFERENCE: &str = "reference";
 }
 
 /// Standard `EndReply.code` rejection values (RFC §6.4).

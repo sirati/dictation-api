@@ -22,6 +22,21 @@ where
     Option::<T>::deserialize(deserializer)
 }
 
+/// Helper for fields that are optional when omitted, but MUST NOT be explicitly `null`.
+///
+/// Combine with `#[serde(default, deserialize_with = "deserialize_optional_non_null")]`:
+/// when the field is absent, `default` produces `None`; when present, `T::deserialize`
+/// runs directly so an explicit `null` is rejected.
+pub(crate) fn deserialize_optional_non_null<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Local IPC transport advertised in `endpoint.json` (RFC §3.1, §3.2).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, TS)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +105,19 @@ pub struct LiveTranscript {
     pub revision: u64,
     pub stable: String,
     pub tentative: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub acked_edit_revision: Option<u64>,
+}
+
+/// Consumer-supplied full-snapshot user edit of the active live transcript span (RFC §5.4.2).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+pub struct LiveTranscriptEdit {
+    #[ts(type = "number")]
+    pub edit_revision: u64,
+    #[ts(type = "number")]
+    pub base_revision: u64,
+    pub text: String,
 }
 
 /// Session phase reported in `ProviderStatus` and `SessionStatus` (RFC §5.4.3).
@@ -245,6 +273,22 @@ pub struct Transcript {
     pub text: String,
     #[serde(default)]
     pub submit: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub acked_edit_revision: Option<u64>,
+}
+
+/// One typed context entry supplied by a Consumer (RFC §5.4.5).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
+pub struct ContextItem {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub text: String,
 }
 
 /// Optional Consumer-supplied input and view context snapshot (RFC §5.4.5).
@@ -253,7 +297,13 @@ pub struct DictationContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub location: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -261,7 +311,7 @@ pub struct DictationContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_cursor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub surrounding: Option<String>,
+    pub items: Option<Vec<ContextItem>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vocabulary: Option<Vec<String>>,
 }

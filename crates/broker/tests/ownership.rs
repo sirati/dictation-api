@@ -2,9 +2,10 @@ use dictation_broker::core::{AppInstanceId, Core, CoreAction, PeerIdentity};
 use dictation_protocol::{
     constants::{
         CORE_FEATURES, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT, FEATURE_CONTEXT, FEATURE_END_INTENT,
-        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, FOCUS_QUERY_WINDOW, HELLO_TIMEOUT,
+        FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_VISUALIZATION,
+        FOCUS_QUERY_WINDOW, HELLO_TIMEOUT, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES,
         OFFER_TIMEOUT, PROVIDER_TIMEOUT, STALL_TIMEOUT, START_TIMEOUT, end_reject_codes,
-        ended_codes, error_codes,
+        ended_codes, error_codes, status_codes, status_states,
     },
     consumer::{ConsumerEvent, SessionSnapshot},
     provider::ProviderEvent,
@@ -63,6 +64,34 @@ fn connect_provider(core: &mut Core, conn: &str, pid: u32, features: &[&str], no
         matches!(actions.as_slice(), [CoreAction::ReplyOk { conn: c, id: 1, .. }] if c == conn),
         "provider hello failed: {actions:?}"
     );
+}
+
+fn connect_processor(
+    core: &mut Core,
+    conn: &str,
+    pid: u32,
+    features: &[&str],
+    now: Instant,
+) -> Value {
+    core.connect(conn.into(), Role::Provider, PeerIdentity::from_pid(pid), now);
+    core.handle_raw_command(
+        conn,
+        raw(json!({
+            "id": 1,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "name": format!("Processor {conn}"),
+            "role": "processor",
+            "features": features,
+        })),
+        now,
+    );
+    let actions = core.drain_actions();
+    match actions.as_slice() {
+        [CoreAction::ReplyOk { conn: c, id: 1, ok }] if c == conn => ok.clone(),
+        other => panic!("processor hello failed: {other:?}"),
+    }
 }
 
 fn start_captured(
@@ -635,4 +664,1090 @@ fn visualization_throttle_policy_end_and_disconnect_matrix() {
     assert_eq!(FEATURE_VISUALIZATION, "visualization");
     assert_eq!(FEATURE_END_INTENT, "end_intent");
     assert_eq!(FEATURE_CONTEXT, "context");
+}
+
+#[test]
+fn hello_feature_filtering_and_role_isolation() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+
+    // 1. live_transcript_edit omitted unless live_transcript is also negotiated (Consumer & Provider).
+    core.connect("c1".into(), Role::Consumer, PeerIdentity::from_pid(10), t0);
+    core.handle_raw_command(
+        "c1",
+        raw(json!({
+            "id": 1,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "application": { "id": "org.test.c1", "name": "C1" },
+            "features": [FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_CONTEXT]
+        })),
+        t0,
+    );
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { ok, .. }] => {
+            assert_eq!(ok["features"], json!([FEATURE_CONTEXT]));
+        }
+        other => panic!("unexpected c1 hello reply: {other:?}"),
+    }
+
+    // Policy denying live_transcript also strips live_transcript_edit.
+    core.policy_deny_feature(FEATURE_LIVE_TRANSCRIPT.into());
+    core.connect("c2".into(), Role::Consumer, PeerIdentity::from_pid(11), t0);
+    core.handle_raw_command(
+        "c2",
+        raw(json!({
+            "id": 1,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "application": { "id": "org.test.c2", "name": "C2" },
+            "features": [FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_CONTEXT]
+        })),
+        t0,
+    );
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { ok, .. }] => {
+            assert_eq!(ok["features"], json!([FEATURE_CONTEXT]));
+        }
+        other => panic!("unexpected c2 hello reply: {other:?}"),
+    }
+
+    core.connect("p_cap_denied".into(), Role::Provider, PeerIdentity::from_pid(12), t0);
+    core.handle_raw_command(
+        "p_cap_denied",
+        raw(json!({
+            "id": 1,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "name": "CapDenied",
+            "features": [FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT]
+        })),
+        t0,
+    );
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { ok, .. }] => {
+            assert_eq!(ok["features"], json!([]));
+        }
+        other => panic!("unexpected p_cap_denied hello reply: {other:?}"),
+    }
+    core.disconnect("p_cap_denied", t0);
+    core.drain_actions();
+    core.policy_reset();
+
+    // 2. Processor hello strips capture-only features ("visualization", "end_intent")
+    //    and enforces live_transcript dependency for live_transcript_edit.
+    let proc1_ok = connect_processor(&mut core, "proc1", 20, &all_features(), t0);
+    assert_eq!(
+        proc1_ok["features"],
+        json!([FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_CONTEXT])
+    );
+
+    let proc2_ok = connect_processor(
+        &mut core,
+        "proc2",
+        21,
+        &[
+            FEATURE_VISUALIZATION,
+            FEATURE_LIVE_TRANSCRIPT_EDIT,
+            FEATURE_END_INTENT,
+            FEATURE_CONTEXT,
+        ],
+        t0,
+    );
+    assert_eq!(proc2_ok["features"], json!([FEATURE_CONTEXT]));
+
+    // 3. Processor cannot call begin -> invalid_state.
+    core.handle_raw_command("proc1", raw(json!({ "id": 2, "op": "begin" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 2, error, .. }] if error.code == error_codes::INVALID_STATE
+    ));
+
+    // 4. Consumer start and Broker trigger_start ignore processor-only peers -> provider_unavailable.
+    core.observe_activation(AppInstanceId::Pid(10), "win".into(), t0);
+    core.handle_raw_command("c1", raw(json!({ "id": 2, "op": "start" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 2, error, .. }] if error.code == error_codes::PROVIDER_UNAVAILABLE
+    ));
+    let trig_err = core.trigger_start(t0).unwrap_err();
+    assert_eq!(trig_err.code, error_codes::PROVIDER_UNAVAILABLE);
+
+    // 5. Once a capture provider connects AFTER processors, start selects the capture provider.
+    connect_provider(&mut core, "cap", 30, &all_features(), t0);
+    let (sid, _) = start_captured(&mut core, "c1", 10, "cap", 3, t0);
+    assert!(!sid.is_empty());
+}
+
+#[test]
+fn structured_context_bounds_and_asymmetric_storage_for_processors() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    // Capture provider does NOT negotiate "context", while Consumer and Processor DO.
+    connect_provider(&mut core, "cap", 100, &[FEATURE_LIVE_TRANSCRIPT], t0);
+    connect_processor(&mut core, "proc", 101, &[FEATURE_CONTEXT], t0);
+    connect_consumer(&mut core, "c", 200, &all_features(), t0);
+    core.observe_activation(AppInstanceId::Pid(200), "win".into(), t0);
+
+    // Structured DictationContext with title, summary, language, items[] exceeding MAX_CONTEXT_ITEMS -> invalid_argument.
+    let too_many_items: Vec<Value> = (0..=MAX_CONTEXT_ITEMS)
+        .map(|i| json!({ "kind": "reference", "text": format!("item {i}") }))
+        .collect();
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 2,
+            "op": "start",
+            "context": { "items": too_many_items }
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 2, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Combined context text exceeding MAX_CONTEXT_TOTAL_BYTES (65536) -> invalid_argument.
+    let chunk = "a".repeat(4096);
+    let oversized_items: Vec<Value> = (0..17)
+        .map(|_| json!({ "kind": "reference", "text": chunk }))
+        .collect();
+    assert!(17 * 4096 > MAX_CONTEXT_TOTAL_BYTES);
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 3,
+            "op": "start",
+            "context": { "items": oversized_items }
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 3, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Valid structured context on start: withheld from capture provider (no "context"),
+    // stored on session for downstream processor!
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 4,
+            "op": "start",
+            "context": {
+                "field_kind": "code",
+                "language": "rust",
+                "title": "Broker Rev2",
+                "summary": "Implementing structured context.",
+                "before_cursor": "let x = ",
+                "items": [
+                    {
+                        "kind": "conversation_turn",
+                        "role": "assistant",
+                        "text": "Keep context asymmetric."
+                    },
+                    {
+                        "kind": "quoted_excerpt",
+                        "label": "RFC §5.4.6",
+                        "language": "markdown",
+                        "text": "Store latest_context on the session."
+                    }
+                ],
+                "vocabulary": ["DictationContext", "ProcessSession"]
+            }
+        })),
+        t0,
+    );
+    let sid = match core.drain_actions().as_slice() {
+        [
+            CoreAction::ProviderEvent {
+                conn,
+                event:
+                    ProviderEvent::StartSession {
+                        session,
+                        captured: true,
+                        context: None,
+                        ..
+                    },
+            },
+        ] if conn == "cap" => session.clone(),
+        other => panic!("expected start_session without context on cap, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "cap",
+        raw(json!({ "id": 5, "op": "start_result", "session": sid, "accepted": true })),
+        t0,
+    );
+    core.drain_actions();
+
+    // Mid-session context update replaces latest_context without forwarding to cap.
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 6,
+            "op": "context",
+            "session": sid,
+            "context": {
+                "title": "Updated Title",
+                "summary": "Updated summary",
+                "language": "rust",
+                "items": [{ "kind": "surrounding_before", "text": "fn main() {" }]
+            }
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyOk { conn, id: 6, .. }] if conn == "c"
+    ));
+
+    // Capture completes -> processor receives the updated structured context!
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 7,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "raw speech" }
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    let proc_ev = actions.iter().find_map(|a| match a {
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession { context, features, .. },
+        } if conn == "proc" => Some((context.clone(), features.clone())),
+        _ => None,
+    });
+    let (proc_ctx, proc_feats) = proc_ev.expect("process_session for proc");
+    assert_eq!(proc_feats, vec![FEATURE_CONTEXT.to_string()]);
+    let ctx = proc_ctx.expect("asymmetric latest_context delivered to processor");
+    assert_eq!(ctx.title.as_deref(), Some("Updated Title"));
+    assert_eq!(ctx.summary.as_deref(), Some("Updated summary"));
+    assert_eq!(ctx.language.as_deref(), Some("rust"));
+    assert_eq!(ctx.items.as_ref().unwrap().len(), 1);
+
+    // Mid-session context(null) during post-processing clears latest_context and relays to active processor.
+    core.handle_raw_command(
+        "c",
+        raw(json!({ "id": 8, "op": "context", "session": sid, "context": null })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Context { session, context: None }
+        } if conn == "proc" && session == &sid
+    )));
+}
+
+#[test]
+fn live_transcript_edit_validation_watchdog_and_claim_transfer() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    // Capture provider does NOT negotiate live_transcript_edit, Consumer A & B and Processor DO.
+    connect_provider(
+        &mut core,
+        "cap",
+        100,
+        &[FEATURE_LIVE_TRANSCRIPT, FEATURE_CONTEXT],
+        t0,
+    );
+    connect_processor(&mut core, "proc", 101, &all_features(), t0);
+    connect_consumer(&mut core, "ca", 200, &all_features(), t0);
+    connect_consumer(&mut core, "cb", 201, &all_features(), t0);
+    connect_consumer(&mut core, "c_no_edit", 202, &[FEATURE_LIVE_TRANSCRIPT], t0);
+
+    let (sid, snap) = start_captured(&mut core, "ca", 200, "cap", 2, t0);
+    assert_eq!(snap.last_edit_revision, Some(0));
+
+    // base_revision > last_revision (currently 0) -> invalid_argument.
+    core.handle_raw_command(
+        "ca",
+        raw(json!({
+            "id": 3,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 1, "text": "too early" }
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 3, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Capture emits LiveTranscript revision 1.
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 10,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 1, "stable": "ship ", "tentative": "draft" }
+        })),
+        t0,
+    );
+    core.drain_actions();
+
+    // Consumer A sends valid live_transcript_edit at t0 + 500ms; does NOT forward to cap (unnegotiated),
+    // does NOT reset cap's STALL_TIMEOUT!
+    let t_edit = t0 + Duration::from_millis(500);
+    core.handle_raw_command(
+        "ca",
+        raw(json!({
+            "id": 4,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 1, "text": "ship RFC-Draft" }
+        })),
+        t_edit,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyOk { conn, id: 4, .. }] if conn == "ca"
+    ));
+
+    // Duplicate edit_revision -> invalid_argument.
+    core.handle_raw_command(
+        "ca",
+        raw(json!({
+            "id": 5,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 1, "text": "dup" }
+        })),
+        t_edit,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 5, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Provider watchdog was NOT reset by live_transcript_edit -> stalls at t0 + STALL_TIMEOUT!
+    core.expire_at(t0 + STALL_TIMEOUT);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Status { status, .. } }]
+            if conn == "ca" && status.stalled
+    ));
+
+    // Provider acked_edit_revision > last_edit_revision (1) fails invalid_argument on LiveTranscript & Complete.
+    let t1 = t0 + STALL_TIMEOUT + Duration::from_millis(10);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 11,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 2, "stable": "x", "tentative": "", "acked_edit_revision": 2 }
+        })),
+        t1,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 11, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 12,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "x", "acked_edit_revision": 2 }
+        })),
+        t1,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 12, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Valid acked_edit_revision == 1 succeeds on LiveTranscript.
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 13,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 2, "stable": "ship RFC-Draft", "tentative": "", "acked_edit_revision": 1 }
+        })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::LiveTranscript { transcript, .. }
+        } if conn == "ca" && transcript.revision == 2 && transcript.acked_edit_revision == Some(1)
+    )));
+
+    // Set context on ca, then cb claims with context: None -> clears latest_context AND latest_live_edit,
+    // while preserving monotonic last_edit_revision == 1 in cb's SessionSnapshot!
+    core.handle_raw_command(
+        "ca",
+        raw(json!({
+            "id": 6,
+            "op": "context",
+            "session": sid,
+            "context": { "title": "Secret A" }
+        })),
+        t1,
+    );
+    core.drain_actions();
+
+    core.observe_activation(AppInstanceId::Pid(201), "win-b".into(), t1);
+    core.handle_raw_command("cb", raw(json!({ "id": 7, "op": "claim" })), t1);
+    let actions = core.drain_actions();
+    let cb_snap = actions
+        .iter()
+        .find_map(|a| match a {
+            CoreAction::ReplyOk { conn, id: 7, ok } if conn == "cb" => {
+                Some(serde_json::from_value::<SessionSnapshot>(ok.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("cb claim snapshot");
+    assert_eq!(cb_snap.last_edit_revision, Some(1));
+
+    // cb attempting edit_revision == 1 fails invalid_argument (monotonic across claim!).
+    core.handle_raw_command(
+        "cb",
+        raw(json!({
+            "id": 8,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 2, "text": "stale rev" }
+        })),
+        t1,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 8, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Without any new edit from cb, cap completes -> processor receives context: None and latest_edit: None!
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 14,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "raw", "acked_edit_revision": 1 }
+        })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession {
+                last_revision: 2,
+                context: None,
+                latest_edit: None,
+                ..
+            }
+        } if conn == "proc"
+    )));
+
+    // cb sends edit_revision: 2 during post-processing -> relayed directly to active processor!
+    core.handle_raw_command(
+        "cb",
+        raw(json!({
+            "id": 9,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 2, "base_revision": 2, "text": "from B" }
+        })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::LiveTranscriptEdit { edit, .. }
+        } if conn == "proc" && edit.edit_revision == 2 && edit.text == "from B"
+    )));
+
+    // Consumer without live_transcript_edit gets unsupported_feature.
+    core.observe_activation(AppInstanceId::Pid(202), "win-no-edit".into(), t1);
+    let (sid2, snap2) = start_captured(&mut core, "c_no_edit", 202, "cap", 20, t1);
+    assert_eq!(snap2.last_edit_revision, None);
+    core.handle_raw_command(
+        "c_no_edit",
+        raw(json!({
+            "id": 21,
+            "op": "live_transcript_edit",
+            "session": sid2,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "nope" }
+        })),
+        t1,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 21, error, .. }] if error.code == error_codes::UNSUPPORTED_FEATURE
+    ));
+}
+
+#[test]
+fn multi_processor_pipeline_chaining_bypass_and_uncaptured_finished() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    connect_provider(&mut core, "cap", 100, &all_features(), t0);
+    connect_processor(&mut core, "p1", 101, &all_features(), t0);
+    connect_processor(&mut core, "p2", 102, &[FEATURE_LIVE_TRANSCRIPT, FEATURE_CONTEXT], t0);
+    connect_consumer(&mut core, "c", 200, &all_features(), t0);
+
+    // 1. Captured session chained through p1 -> p2 with pending_end auto-accept,
+    //    monotonic live_transcript revisions, and role isolation checks.
+    let (sid, _) = start_captured(&mut core, "c", 200, "cap", 2, t0);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 10,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 3, "stable": "um ", "tentative": "hello" }
+        })),
+        t0,
+    );
+    core.drain_actions();
+
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 3,
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 3, "text": "Hello" }
+        })),
+        t0,
+    );
+    core.drain_actions();
+
+    core.handle_raw_command("c", raw(json!({ "id": 4, "op": "end", "session": sid })), t0);
+    core.drain_actions();
+
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 11,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "um hello", "submit": false }
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    // Response-before-event on cap, auto-accept end BEFORE Status(formatting), ProcessSession to p1.
+    let cap_ok_pos = actions
+        .iter()
+        .position(|a| matches!(a, CoreAction::ReplyOk { conn, id: 11, .. } if conn == "cap"))
+        .expect("cap complete ok");
+    let end_ok_pos = actions
+        .iter()
+        .position(|a| matches!(a, CoreAction::ReplyOk { conn, id: 4, ok } if conn == "c" && ok["accepted"] == true))
+        .expect("auto-accepted end");
+    let status_pos = actions
+        .iter()
+        .position(|a| matches!(
+            a,
+            CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Status { status, .. } }
+                if conn == "c"
+                    && status.phase == SessionPhase::Processing
+                    && status.state == status_states::OK
+                    && !status.stalled
+                    && status.code.as_deref() == Some(status_codes::FORMATTING)
+        ))
+        .expect("formatting status");
+    assert!(cap_ok_pos < end_ok_pos);
+    assert!(end_ok_pos < status_pos);
+
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession {
+                session,
+                transcript,
+                last_revision: 3,
+                captured: true,
+                target: Some(_),
+                latest_edit: Some(edit),
+                features,
+                ..
+            }
+        } if conn == "p1"
+            && session == &sid
+            && transcript.text == "um hello"
+            && edit.edit_revision == 1
+            && features == &vec![
+                FEATURE_LIVE_TRANSCRIPT.to_string(),
+                FEATURE_LIVE_TRANSCRIPT_EDIT.to_string(),
+                FEATURE_CONTEXT.to_string(),
+            ]
+    )));
+
+    // Role isolation during post-processing:
+    // - cap calling heartbeat/status/live_transcript/complete/cancel/visualization/resolve_end -> invalid_state.
+    for (idx, op_json) in [
+        json!({ "id": 30, "op": "heartbeat", "session": sid }),
+        json!({ "id": 31, "op": "visualization", "session": sid, "frame": { "level": 0.5 } }),
+        json!({ "id": 32, "op": "resolve_end", "session": sid, "request_id": 1, "accepted": false }),
+        json!({ "id": 33, "op": "complete", "session": sid, "transcript": { "text": "dup" } }),
+        json!({ "id": 34, "op": "cancel", "session": sid }),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        core.handle_raw_command("cap", raw(op_json), t0);
+        assert!(
+            matches!(
+                core.drain_actions().as_slice(),
+                [CoreAction::ReplyError { error, .. }] if error.code == error_codes::INVALID_STATE
+            ),
+            "cap call #{idx} should fail invalid_state"
+        );
+    }
+
+    // - p2 (not active yet) calling heartbeat -> unknown_session.
+    core.handle_raw_command("p2", raw(json!({ "id": 40, "op": "heartbeat", "session": sid })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 40, error, .. }] if error.code == error_codes::UNKNOWN_SESSION
+    ));
+
+    // - p1 (active processor) calling visualization / resolve_end -> invalid_state.
+    core.handle_raw_command(
+        "p1",
+        raw(json!({ "id": 41, "op": "visualization", "session": sid, "frame": { "level": 0.1 } })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 41, error, .. }] if error.code == error_codes::INVALID_STATE
+    ));
+    core.handle_raw_command(
+        "p1",
+        raw(json!({ "id": 42, "op": "resolve_end", "session": sid, "request_id": 1, "accepted": true })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 42, error, .. }] if error.code == error_codes::INVALID_STATE
+    ));
+
+    // - p1 emitting live_transcript revision <= 3 fails invalid_argument; revision 4 succeeds!
+    core.handle_raw_command(
+        "p1",
+        raw(json!({
+            "id": 43,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 3, "stable": "bad", "tentative": "" }
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 43, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+    core.handle_raw_command(
+        "p1",
+        raw(json!({
+            "id": 44,
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 4, "stable": "Hello,", "tentative": "", "acked_edit_revision": 1 }
+        })),
+        t0,
+    );
+    core.drain_actions();
+
+    // p1 completes with post_process: false (MUST be ignored on processor stages!) -> advances to p2 with last_revision: 4!
+    core.handle_raw_command(
+        "p1",
+        raw(json!({
+            "id": 45,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "Hello,", "submit": false, "acked_edit_revision": 1 },
+            "post_process": false
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession {
+                session,
+                transcript,
+                last_revision: 4,
+                latest_edit: None, // p2 did not negotiate live_transcript_edit
+                ..
+            }
+        } if conn == "p2" && session == &sid && transcript.text == "Hello,"
+    )));
+
+    // p1 is now finished with the session -> heartbeat returns unknown_session.
+    core.handle_raw_command("p1", raw(json!({ "id": 46, "op": "heartbeat", "session": sid })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 46, error, .. }] if error.code == error_codes::UNKNOWN_SESSION
+    ));
+
+    // p2 completes -> Consumer gets final Transcript, ack sends Finished(applied: true, transcript: None) to cap.
+    core.handle_raw_command(
+        "p2",
+        raw(json!({
+            "id": 50,
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "Hello!", "submit": true, "acked_edit_revision": 1 }
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Transcript { transcript, .. }
+        } if conn == "c" && transcript.text == "Hello!" && transcript.submit && transcript.acked_edit_revision == Some(1)
+    )));
+    core.handle_raw_command(
+        "c",
+        raw(json!({ "id": 51, "op": "ack", "session": sid, "applied": true })),
+        t0,
+    );
+    assert!(core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Finished { applied: true, transcript: None, .. }
+        } if conn == "cap"
+    )));
+
+    // 2. Bypasses on capture complete: post_process == false AND empty+submit skip processors!
+    let (sid_skip, _) = start_captured(&mut core, "c", 200, "cap", 60, t0);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 61,
+            "op": "complete",
+            "session": sid_skip,
+            "transcript": { "text": "already clean" },
+            "post_process": false
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { event: ProviderEvent::ProcessSession { .. }, .. }
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Transcript { transcript, .. } }
+            if conn == "c" && transcript.text == "already clean"
+    )));
+    core.handle_raw_command("c", raw(json!({ "id": 62, "op": "ack", "session": sid_skip, "applied": true })), t0);
+    core.drain_actions();
+
+    let (sid_submit, _) = start_captured(&mut core, "c", 200, "cap", 63, t0);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 64,
+            "op": "complete",
+            "session": sid_submit,
+            "transcript": { "text": "", "submit": true }
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { event: ProviderEvent::ProcessSession { .. }, .. }
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Transcript { transcript, .. } }
+            if conn == "c" && transcript.text.is_empty() && transcript.submit
+    )));
+    core.handle_raw_command("c", raw(json!({ "id": 65, "op": "ack", "session": sid_submit, "applied": true })), t0);
+    core.drain_actions();
+
+    // 3. Uncaptured post-processed completion returns refined transcript in cap's Finished!
+    core.clear_focus();
+    core.handle_raw_command("cap", raw(json!({ "id": 70, "op": "begin" })), t0);
+    let sid_uncap = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "cap",
+        raw(json!({
+            "id": 71,
+            "op": "complete",
+            "session": sid_uncap,
+            "transcript": { "text": "raw uncaptured" }
+        })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession {
+                captured: false,
+                target: None,
+                context: None,
+                latest_edit: None,
+                features,
+                ..
+            }
+        } if conn == "p1" && features.is_empty()
+    )));
+    core.handle_raw_command(
+        "p1",
+        raw(json!({ "id": 72, "op": "complete", "session": sid_uncap, "transcript": { "text": "stage1" } })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "p2",
+        raw(json!({ "id": 73, "op": "complete", "session": sid_uncap, "transcript": { "text": "Refined uncaptured." } })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Finished {
+                applied: false,
+                transcript: Some(tx),
+                message: None,
+                ..
+            }
+        } if conn == "cap" && tx.text == "Refined uncaptured."
+    )));
+    assert_eq!(core.next_deadline(), None);
+}
+
+#[test]
+fn processor_fallback_semantic_cancel_disconnects_and_offer_resolution() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    connect_provider(&mut core, "cap", 100, &all_features(), t0);
+    connect_processor(&mut core, "p1", 101, &all_features(), t0);
+    connect_processor(&mut core, "p2", 102, &all_features(), t0);
+    connect_consumer(&mut core, "c", 200, &all_features(), t0);
+
+    // 1. Non-semantic cancel(error) on p1 falls back to stage_transcript and advances to p2;
+    //    PROVIDER_TIMEOUT on p2 sends ended(timeout) to p2 and delivers fallback to Consumer!
+    let (sid1, _) = start_captured(&mut core, "c", 200, "cap", 2, t0);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({ "id": 3, "op": "complete", "session": sid1, "transcript": { "text": "asr fallback" } })),
+        t0,
+    );
+    core.drain_actions();
+
+    core.handle_raw_command(
+        "p1",
+        raw(json!({ "id": 4, "op": "cancel", "session": sid1, "code": "error", "message": "oom" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession { transcript, .. }
+        } if conn == "p2" && transcript.text == "asr fallback"
+    )));
+
+    core.expire_at(t0 + PROVIDER_TIMEOUT);
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { code, .. }
+        } if conn == "p2" && code == ended_codes::TIMEOUT
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Transcript { transcript, .. }
+        } if conn == "c" && transcript.text == "asr fallback"
+    )));
+    core.handle_raw_command(
+        "c",
+        raw(json!({ "id": 5, "op": "ack", "session": sid1, "applied": true })),
+        t0 + PROVIDER_TIMEOUT,
+    );
+    core.drain_actions();
+
+    // 2. Semantic cancel(no_speech) on p1 aborts session and notifies BOTH Consumer AND Capture Provider!
+    let t1 = t0 + PROVIDER_TIMEOUT;
+    let (sid2, _) = start_captured(&mut core, "c", 200, "cap", 10, t1);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({ "id": 11, "op": "complete", "session": sid2, "transcript": { "text": "uh" } })),
+        t1,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "p1",
+        raw(json!({ "id": 12, "op": "cancel", "session": sid2, "code": "no_speech" })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Ended { code, .. } }
+            if conn == "c" && code == ended_codes::NO_SPEECH
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::Ended { code, .. } }
+            if conn == "cap" && code == ended_codes::NO_SPEECH
+    )));
+
+    // 3. Consumer cancel during post-processing notifies BOTH active processor AND capture provider!
+    let (sid3, _) = start_captured(&mut core, "c", 200, "cap", 20, t1);
+    core.handle_raw_command(
+        "cap",
+        raw(json!({ "id": 21, "op": "complete", "session": sid3, "transcript": { "text": "cancel me" } })),
+        t1,
+    );
+    core.drain_actions();
+    core.handle_raw_command("c", raw(json!({ "id": 22, "op": "cancel", "session": sid3 })), t1);
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::Ended { code, .. } }
+            if conn == "p1" && code == ended_codes::USER_CANCELLED
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::Ended { code, .. } }
+            if conn == "cap" && code == ended_codes::USER_CANCELLED
+    )));
+
+    // 4. pending_offers accept while in_post_processing emits target_updated to BOTH cap and active processor!
+    core.observe_activation(AppInstanceId::Pid(200), "win".into(), t1);
+    core.handle_raw_command("cap", raw(json!({ "id": 30, "op": "begin" })), t1);
+    let sid4 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "cap",
+        raw(json!({ "id": 31, "op": "complete", "session": sid4, "transcript": { "text": "offer race" } })),
+        t1,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "c",
+        raw(json!({
+            "id": 32,
+            "op": "accept",
+            "session": sid4,
+            "context": { "title": "Late Accept" }
+        })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::TargetUpdated { captured: true, context: Some(ctx), .. }
+        } if conn == "cap" && ctx.title.as_deref() == Some("Late Accept")
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::TargetUpdated { captured: true, context: Some(ctx), features, .. }
+        } if conn == "p1"
+            && ctx.title.as_deref() == Some("Late Accept")
+            && !features.iter().any(|f| f == FEATURE_VISUALIZATION || f == FEATURE_END_INTENT)
+    )));
+
+    // 5. Active processor p1 disconnects -> falls back to p2; capture provider disconnects while p2 runs ->
+    //    session SURVIVES and delivers to Consumer!
+    core.disconnect("p1", t1);
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::ProcessSession { transcript, captured: true, context: Some(ctx), .. }
+        } if conn == "p2" && transcript.text == "offer race" && ctx.title.as_deref() == Some("Late Accept")
+    )));
+
+    core.disconnect("cap", t1);
+    assert!(core.drain_actions().is_empty(), "captured post-processing survives cap disconnect");
+
+    core.handle_raw_command(
+        "p2",
+        raw(json!({ "id": 33, "op": "complete", "session": sid4, "transcript": { "text": "Survived!" } })),
+        t1,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Transcript { transcript, .. }
+        } if conn == "c" && transcript.text == "Survived!"
+    )));
+    core.handle_raw_command("c", raw(json!({ "id": 34, "op": "ack", "session": sid4, "applied": true })), t1);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyOk { conn, id: 34, .. }] if conn == "c"
+    ));
+
+    // 6. Capture provider disconnect during UNCAPTURED post-processing aborts active processor.
+    connect_provider(&mut core, "cap2", 103, &all_features(), t1);
+    core.clear_focus();
+    core.handle_raw_command("cap2", raw(json!({ "id": 40, "op": "begin" })), t1);
+    let sid5 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "cap2",
+        raw(json!({ "id": 41, "op": "complete", "session": sid5, "transcript": { "text": "orphan" } })),
+        t1,
+    );
+    core.drain_actions();
+    core.disconnect("cap2", t1);
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { code, .. }
+        } if conn == "p2" && code == ended_codes::PROVIDER_DISCONNECTED
+    )));
+    assert_eq!(core.next_deadline(), None);
 }

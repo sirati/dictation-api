@@ -440,6 +440,20 @@ impl Consumer {
         Ok(())
     }
 
+    pub fn live_transcript_edit(
+        &self,
+        session: &str,
+        edit: LiveTranscriptEdit,
+    ) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ConsumerRequest::LiveTranscriptEdit {
+                session: session.to_string(),
+                edit,
+            })?;
+        Ok(())
+    }
+
     pub fn end(&self, session: &str) -> Result<EndReply> {
         self.connection.request_typed(&ConsumerRequest::End {
             session: session.to_string(),
@@ -502,41 +516,94 @@ impl Consumer {
 #[derive(Clone)]
 pub struct Provider {
     connection: Connection,
+    role: ProviderRole,
     protocol_minor: u32,
     features: Vec<String>,
 }
 
 impl Provider {
-    /// Connect to the Provider endpoint via `endpoint.json` (or default) and perform `hello`.
+    /// Connect to the Provider endpoint via `endpoint.json` (or default) as `ProviderRole::Capture`
+    /// and perform `hello`.
     pub fn connect(
         name: impl Into<String>,
         features: Vec<String>,
         endpoint: Option<&Path>,
     ) -> Result<Self> {
-        let connection = Connection::connect(Role::Provider, endpoint)?;
-        Self::from_connection(connection, name, features)
+        Self::connect_with_role(name, ProviderRole::Capture, features, endpoint)
     }
 
-    /// Connect directly to a Provider socket/pipe path and perform `hello`.
+    /// Connect to the Provider endpoint via `endpoint.json` (or default) with an explicit `ProviderRole`
+    /// and perform `hello`.
+    pub fn connect_with_role(
+        name: impl Into<String>,
+        role: ProviderRole,
+        features: Vec<String>,
+        endpoint: Option<&Path>,
+    ) -> Result<Self> {
+        let connection = Connection::connect(Role::Provider, endpoint)?;
+        Self::from_connection_with_role(connection, name, role, features)
+    }
+
+    /// Connect to the Provider endpoint via `endpoint.json` (or default) as `ProviderRole::Processor`
+    /// and perform `hello`.
+    pub fn connect_processor(
+        name: impl Into<String>,
+        features: Vec<String>,
+        endpoint: Option<&Path>,
+    ) -> Result<Self> {
+        Self::connect_with_role(name, ProviderRole::Processor, features, endpoint)
+    }
+
+    /// Connect directly to a Provider socket/pipe path as `ProviderRole::Capture` and perform `hello`.
     pub fn connect_path(
         name: impl Into<String>,
         features: Vec<String>,
         socket_path: &Path,
     ) -> Result<Self> {
-        let connection = Connection::connect_path(Role::Provider, socket_path)?;
-        Self::from_connection(connection, name, features)
+        Self::connect_path_with_role(name, ProviderRole::Capture, features, socket_path)
     }
 
-    /// Complete the Provider `hello` handshake over an existing `Connection`.
+    /// Connect directly to a Provider socket/pipe path with an explicit `ProviderRole` and perform `hello`.
+    pub fn connect_path_with_role(
+        name: impl Into<String>,
+        role: ProviderRole,
+        features: Vec<String>,
+        socket_path: &Path,
+    ) -> Result<Self> {
+        let connection = Connection::connect_path(Role::Provider, socket_path)?;
+        Self::from_connection_with_role(connection, name, role, features)
+    }
+
+    /// Connect directly to a Provider socket/pipe path as `ProviderRole::Processor` and perform `hello`.
+    pub fn connect_processor_path(
+        name: impl Into<String>,
+        features: Vec<String>,
+        socket_path: &Path,
+    ) -> Result<Self> {
+        Self::connect_path_with_role(name, ProviderRole::Processor, features, socket_path)
+    }
+
+    /// Complete the Provider `hello` handshake over an existing `Connection` as `ProviderRole::Capture`.
     pub fn from_connection(
         connection: Connection,
         name: impl Into<String>,
+        features: Vec<String>,
+    ) -> Result<Self> {
+        Self::from_connection_with_role(connection, name, ProviderRole::Capture, features)
+    }
+
+    /// Complete the Provider `hello` handshake over an existing `Connection` with an explicit `ProviderRole`.
+    pub fn from_connection_with_role(
+        connection: Connection,
+        name: impl Into<String>,
+        role: ProviderRole,
         features: Vec<String>,
     ) -> Result<Self> {
         let reply: HelloReply = connection.request_typed(&ProviderRequest::Hello {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
             name: name.into(),
+            role: Some(role),
             features,
         })?;
         if reply.major != PROTOCOL_MAJOR {
@@ -548,9 +615,14 @@ impl Provider {
         }
         Ok(Self {
             connection,
+            role,
             protocol_minor: reply.minor,
             features: reply.features,
         })
+    }
+
+    pub fn role(&self) -> ProviderRole {
+        self.role
     }
 
     pub fn protocol_minor(&self) -> u32 {
@@ -650,9 +722,19 @@ impl Provider {
     }
 
     pub fn complete(&self, session: &str, transcript: Transcript) -> Result<()> {
+        self.complete_with_options(session, transcript, None)
+    }
+
+    pub fn complete_with_options(
+        &self,
+        session: &str,
+        transcript: Transcript,
+        post_process: Option<bool>,
+    ) -> Result<()> {
         let _: EmptyOk = self.connection.request_typed(&ProviderRequest::Complete {
             session: session.to_string(),
             transcript,
+            post_process,
         })?;
         Ok(())
     }
@@ -810,6 +892,7 @@ mod tests {
                 features: vec![FEATURE_CONTEXT.into(), FEATURE_END_INTENT.into()],
                 status: SessionStatus::initial_capturing(),
                 latest_transcript: None,
+                last_edit_revision: None,
             };
             stream.write_all(&encode_ok(cmd.id, &snap).unwrap()).unwrap();
 
@@ -854,6 +937,7 @@ mod tests {
                         transcript: Transcript {
                             text: "Hello world.".into(),
                             submit: false,
+                            acked_edit_revision: None,
                         },
                     })
                     .unwrap(),
@@ -1107,6 +1191,7 @@ mod tests {
                 Transcript {
                     text: "Done".into(),
                     submit: true,
+                    acked_edit_revision: None,
                 },
             )
             .unwrap();
@@ -1193,5 +1278,229 @@ mod tests {
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn consumer_live_transcript_edit_and_processor_provider_flow() {
+        let consumer_sock = temp_sock_path("consumer-edit");
+        let _ = std::fs::remove_file(&consumer_sock);
+        let consumer_listener = UnixListener::bind(&consumer_sock).unwrap();
+
+        let consumer_server = std::thread::spawn(move || {
+            let (mut stream, _) = consumer_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // hello
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![
+                                FEATURE_LIVE_TRANSCRIPT.into(),
+                                FEATURE_LIVE_TRANSCRIPT_EDIT.into(),
+                                FEATURE_CONTEXT.into(),
+                            ],
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // live_transcript_edit
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::LiveTranscriptEdit {
+                    session: "s-7".into(),
+                    edit: LiveTranscriptEdit {
+                        edit_revision: 1,
+                        base_revision: 2,
+                        text: "fixed RFC-Draft".into(),
+                    },
+                }
+            );
+            stream
+                .write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap())
+                .unwrap();
+        });
+
+        let consumer = Consumer::connect_path(
+            ApplicationInfo {
+                id: "org.example.editor".into(),
+                name: "Editor".into(),
+                icon_png: None,
+            },
+            vec![
+                FEATURE_LIVE_TRANSCRIPT.into(),
+                FEATURE_LIVE_TRANSCRIPT_EDIT.into(),
+                FEATURE_CONTEXT.into(),
+            ],
+            &consumer_sock,
+        )
+        .unwrap();
+        assert!(consumer.has_feature(FEATURE_LIVE_TRANSCRIPT_EDIT));
+        consumer
+            .live_transcript_edit(
+                "s-7",
+                LiveTranscriptEdit {
+                    edit_revision: 1,
+                    base_revision: 2,
+                    text: "fixed RFC-Draft".into(),
+                },
+            )
+            .unwrap();
+        consumer_server.join().unwrap();
+        let _ = std::fs::remove_file(&consumer_sock);
+
+        // Processor provider handshake, process_session, live_transcript_edit event, complete_with_options
+        let proc_sock = temp_sock_path("processor");
+        let _ = std::fs::remove_file(&proc_sock);
+        let proc_listener = UnixListener::bind(&proc_sock).unwrap();
+
+        let proc_server = std::thread::spawn(move || {
+            let (mut stream, _) = proc_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // hello must declare role: processor
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Hello {
+                    role: Some(ProviderRole::Processor),
+                    ..
+                }
+            ));
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: PROCESSING_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Emit process_session and live_transcript_edit events
+            stream
+                .write_all(
+                    &encode_event(&ProviderEvent::ProcessSession {
+                        session: "s-7".into(),
+                        transcript: Transcript {
+                            text: "raw draft".into(),
+                            submit: false,
+                            acked_edit_revision: None,
+                        },
+                        last_revision: 2,
+                        captured: true,
+                        target: None,
+                        context: Some(DictationContext {
+                            field_kind: Some(field_kinds::COMMENT.into()),
+                            items: Some(vec![ContextItem {
+                                kind: context_item_kinds::QUOTED_EXCERPT.into(),
+                                role: Some("assistant".into()),
+                                label: None,
+                                language: None,
+                                text: "quoted".into(),
+                            }]),
+                            ..Default::default()
+                        }),
+                        latest_edit: Some(LiveTranscriptEdit {
+                            edit_revision: 1,
+                            base_revision: 2,
+                            text: "fixed RFC-Draft".into(),
+                        }),
+                        features: PROCESSING_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            stream
+                .write_all(
+                    &encode_event(&ProviderEvent::LiveTranscriptEdit {
+                        session: "s-7".into(),
+                        edit: LiveTranscriptEdit {
+                            edit_revision: 2,
+                            base_revision: 3,
+                            text: "fixed RFC-Draft!".into(),
+                        },
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Expect complete_with_options(post_process = Some(false))
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_provider_request().unwrap(),
+                ProviderRequest::Complete {
+                    session: "s-7".into(),
+                    transcript: Transcript {
+                        text: "Fixed RFC-Draft!".into(),
+                        submit: false,
+                        acked_edit_revision: Some(2),
+                    },
+                    post_process: Some(false),
+                }
+            );
+            stream
+                .write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap())
+                .unwrap();
+        });
+
+        let processor = Provider::connect_processor_path(
+            "LLM Cleanup",
+            PROCESSING_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+            &proc_sock,
+        )
+        .unwrap();
+        assert_eq!(processor.role(), ProviderRole::Processor);
+        assert!(processor.has_feature(FEATURE_LIVE_TRANSCRIPT_EDIT));
+
+        let ev1 = processor.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            ev1,
+            ProviderEvent::ProcessSession {
+                ref session,
+                last_revision: 2,
+                latest_edit: Some(_),
+                ..
+            } if session == "s-7"
+        ));
+
+        let ev2 = processor.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            ev2,
+            ProviderEvent::LiveTranscriptEdit {
+                ref session,
+                ref edit
+            } if session == "s-7" && edit.edit_revision == 2
+        ));
+
+        processor
+            .complete_with_options(
+                "s-7",
+                Transcript {
+                    text: "Fixed RFC-Draft!".into(),
+                    submit: false,
+                    acked_edit_revision: Some(2),
+                },
+                Some(false),
+            )
+            .unwrap();
+
+        proc_server.join().unwrap();
+        let _ = std::fs::remove_file(&proc_sock);
     }
 }

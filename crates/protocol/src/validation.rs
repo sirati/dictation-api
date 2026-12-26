@@ -1,7 +1,8 @@
 //! Shared DDP 0.1 validation helpers for Broker and Client implementations.
 
 use crate::{
-    FEATURE_CONTEXT, MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_VOCABULARY, MAX_DIAGNOSTIC_MESSAGE_BYTES,
+    FEATURE_CONTEXT, FEATURE_LIVE_TRANSCRIPT_EDIT, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TEXT_BYTES,
+    MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_VOCABULARY, MAX_DIAGNOSTIC_MESSAGE_BYTES,
     MAX_ENDPOINT_PATH_BYTES, MAX_EXTENSION_ID_BYTES, MAX_FEATURES, MAX_IDENTIFIER_BYTES,
     MAX_OPEN_CODE_BYTES, MAX_SAFE_INT, MAX_SESSION_ID_BYTES, MAX_VISUALIZATION_BANDS,
     PROTOCOL_MAJOR,
@@ -10,8 +11,9 @@ use crate::{
     png::validate_icon_png as png_validate_icon_png,
     provider::{ProviderEvent, ProviderRequest},
     types::{
-        ApiError, ApplicationInfo, DictationContext, Endpoint, LiveTranscript, ProviderStatus,
-        SessionStatus, Transcript, Transport, VisualizationFrame,
+        ApiError, ApplicationInfo, ContextItem, DictationContext, Endpoint, LiveTranscript,
+        LiveTranscriptEdit, ProviderStatus, SessionStatus, Transcript, Transport,
+        VisualizationFrame,
     },
 };
 use std::collections::HashSet;
@@ -89,6 +91,21 @@ pub fn validate_positive_safe_int(value: u64, field: &'static str) -> Result<(),
         Err(ValidationError::new(
             field,
             format!("must be in 1..={MAX_SAFE_INT}, got {value}"),
+        ))
+    }
+}
+
+/// Validate `NonNegativeSafeInt`: integer in `0..=9007199254740991` (`2^53 - 1`, RFC §2.3).
+pub fn validate_non_negative_safe_int(
+    value: u64,
+    field: &'static str,
+) -> Result<(), ValidationError> {
+    if value <= MAX_SAFE_INT {
+        Ok(())
+    } else {
+        Err(ValidationError::new(
+            field,
+            format!("must be in 0..={MAX_SAFE_INT}, got {value}"),
         ))
     }
 }
@@ -308,9 +325,20 @@ pub fn validate_visualization_frame(frame: &VisualizationFrame) -> Result<(), Va
     Ok(())
 }
 
-/// Validate `LiveTranscript` (`revision` is a `PositiveSafeInt`).
+/// Validate `LiveTranscript` (`revision` is a `PositiveSafeInt`, optional `acked_edit_revision` is a `NonNegativeSafeInt`).
 pub fn validate_live_transcript(transcript: &LiveTranscript) -> Result<(), ValidationError> {
-    validate_positive_safe_int(transcript.revision, "transcript.revision")
+    validate_positive_safe_int(transcript.revision, "transcript.revision")?;
+    if let Some(acked) = transcript.acked_edit_revision {
+        validate_non_negative_safe_int(acked, "transcript.acked_edit_revision")?;
+    }
+    Ok(())
+}
+
+/// Validate `LiveTranscriptEdit` (`edit_revision` is a `PositiveSafeInt`, `base_revision` is a `NonNegativeSafeInt`).
+pub fn validate_live_transcript_edit(edit: &LiveTranscriptEdit) -> Result<(), ValidationError> {
+    validate_positive_safe_int(edit.edit_revision, "edit.edit_revision")?;
+    validate_non_negative_safe_int(edit.base_revision, "edit.base_revision")?;
+    Ok(())
 }
 
 /// Validate `ProviderStatus` (`state`, optional `code`, optional `message`).
@@ -349,6 +377,9 @@ pub fn validate_transcript(transcript: &Transcript) -> Result<(), ValidationErro
             "empty transcript text is valid only when submit is true",
         ));
     }
+    if let Some(acked) = transcript.acked_edit_revision {
+        validate_non_negative_safe_int(acked, "transcript.acked_edit_revision")?;
+    }
     Ok(())
 }
 
@@ -372,30 +403,85 @@ pub fn validate_context_text(text: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
+/// Validate one `ContextItem` entry in `DictationContext.items` (RFC §5.4.5).
+pub fn validate_context_item(item: &ContextItem) -> Result<(), ValidationError> {
+    validate_open_code(&item.kind)
+        .map_err(|e| ValidationError::new("context.items.kind", e.detail))?;
+    if let Some(role) = &item.role {
+        validate_bounded_no_control(role, MAX_IDENTIFIER_BYTES, "context.items.role")?;
+    }
+    if let Some(label) = &item.label {
+        validate_bounded_no_control(label, MAX_IDENTIFIER_BYTES, "context.items.label")?;
+    }
+    if let Some(language) = &item.language {
+        validate_open_code(language)
+            .map_err(|e| ValidationError::new("context.items.language", e.detail))?;
+    }
+    validate_context_text(&item.text)
+        .map_err(|e| ValidationError::new("context.items.text", e.detail))?;
+    Ok(())
+}
+
 /// Validate `DictationContext` bounds, uniqueness, and character rules (RFC §5.4.5).
 pub fn validate_dictation_context(ctx: &DictationContext) -> Result<(), ValidationError> {
+    let mut total_bytes: usize = 0;
+
     if let Some(field_kind) = &ctx.field_kind {
         validate_open_code(field_kind)
             .map_err(|e| ValidationError::new("context.field_kind", e.detail))?;
     }
+    if let Some(language) = &ctx.language {
+        validate_open_code(language)
+            .map_err(|e| ValidationError::new("context.language", e.detail))?;
+    }
     if let Some(location) = &ctx.location {
         validate_bounded_no_control(location, MAX_IDENTIFIER_BYTES, "context.location")?;
+    }
+    if let Some(title) = &ctx.title {
+        validate_bounded_no_control(title, MAX_IDENTIFIER_BYTES, "context.title")?;
+    }
+    if let Some(text) = &ctx.summary {
+        validate_context_text(text)
+            .map_err(|e| ValidationError::new("context.summary", e.detail))?;
+        total_bytes = total_bytes.saturating_add(text.len());
     }
     if let Some(text) = &ctx.before_cursor {
         validate_context_text(text)
             .map_err(|e| ValidationError::new("context.before_cursor", e.detail))?;
+        total_bytes = total_bytes.saturating_add(text.len());
     }
     if let Some(text) = &ctx.selected {
         validate_context_text(text)
             .map_err(|e| ValidationError::new("context.selected", e.detail))?;
+        total_bytes = total_bytes.saturating_add(text.len());
     }
     if let Some(text) = &ctx.after_cursor {
         validate_context_text(text)
             .map_err(|e| ValidationError::new("context.after_cursor", e.detail))?;
+        total_bytes = total_bytes.saturating_add(text.len());
     }
-    if let Some(text) = &ctx.surrounding {
-        validate_context_text(text)
-            .map_err(|e| ValidationError::new("context.surrounding", e.detail))?;
+    if let Some(items) = &ctx.items {
+        if items.len() > MAX_CONTEXT_ITEMS {
+            return Err(ValidationError::new(
+                "context.items",
+                format!(
+                    "context items exceed maximum of {MAX_CONTEXT_ITEMS} entries (got {})",
+                    items.len()
+                ),
+            ));
+        }
+        for item in items {
+            validate_context_item(item)?;
+            total_bytes = total_bytes.saturating_add(item.text.len());
+        }
+    }
+    if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
+        return Err(ValidationError::new(
+            "context",
+            format!(
+                "combined context text exceeds {MAX_CONTEXT_TOTAL_BYTES} UTF-8 octets (got {total_bytes})"
+            ),
+        ));
     }
     if let Some(vocab) = &ctx.vocabulary {
         if vocab.len() > MAX_CONTEXT_VOCABULARY {
@@ -528,6 +614,10 @@ pub fn validate_consumer_request(req: &ConsumerRequest) -> Result<(), Validation
                 validate_dictation_context(ctx)?;
             }
         }
+        ConsumerRequest::LiveTranscriptEdit { session, edit } => {
+            validate_session_id(session)?;
+            validate_live_transcript_edit(edit)?;
+        }
         ConsumerRequest::Ack {
             session,
             applied: _,
@@ -562,6 +652,7 @@ pub fn validate_provider_request(req: &ProviderRequest) -> Result<(), Validation
             major,
             minor: _,
             name,
+            role: _,
             features,
         } => {
             if *major != PROTOCOL_MAJOR {
@@ -621,6 +712,7 @@ pub fn validate_provider_request(req: &ProviderRequest) -> Result<(), Validation
         ProviderRequest::Complete {
             session,
             transcript,
+            post_process: _,
         } => {
             validate_session_id(session)?;
             validate_transcript(transcript)?;
@@ -698,6 +790,50 @@ pub fn validate_consumer_event(event: &ConsumerEvent) -> Result<(), ValidationEr
     Ok(())
 }
 
+fn validate_target_binding(
+    session: &str,
+    captured: bool,
+    target: Option<&ApplicationInfo>,
+    context: Option<&DictationContext>,
+    features: &[String],
+) -> Result<(), ValidationError> {
+    validate_session_id(session)?;
+    validate_feature_list(features)?;
+    if !captured {
+        if target.is_some() {
+            return Err(ValidationError::new(
+                "target",
+                "target must be null or omitted when captured is false",
+            ));
+        }
+        if context.is_some() {
+            return Err(ValidationError::new(
+                "context",
+                "context must be null or omitted when captured is false",
+            ));
+        }
+        if !features.is_empty() {
+            return Err(ValidationError::new(
+                "features",
+                "features must be empty when captured is false",
+            ));
+        }
+    }
+    if let Some(app) = target {
+        validate_application_info(app)?;
+    }
+    if let Some(ctx) = context {
+        if !features.iter().any(|f| f == FEATURE_CONTEXT) {
+            return Err(ValidationError::new(
+                "context",
+                "context must be null or omitted when 'context' feature is not active",
+            ));
+        }
+        validate_dictation_context(ctx)?;
+    }
+    Ok(())
+}
+
 /// Validate a `ProviderEvent` against DDP 0.1 schema and bounds (including `TargetBinding` rules).
 pub fn validate_provider_event(event: &ProviderEvent) -> Result<(), ValidationError> {
     match event {
@@ -715,39 +851,41 @@ pub fn validate_provider_event(event: &ProviderEvent) -> Result<(), ValidationEr
             context,
             features,
         } => {
-            validate_session_id(session)?;
-            validate_feature_list(features)?;
-            if !*captured {
-                if target.is_some() {
+            validate_target_binding(
+                session,
+                *captured,
+                target.as_ref(),
+                context.as_ref(),
+                features,
+            )?;
+        }
+        ProviderEvent::ProcessSession {
+            session,
+            transcript,
+            last_revision,
+            captured,
+            target,
+            context,
+            latest_edit,
+            features,
+        } => {
+            validate_target_binding(
+                session,
+                *captured,
+                target.as_ref(),
+                context.as_ref(),
+                features,
+            )?;
+            validate_transcript(transcript)?;
+            validate_non_negative_safe_int(*last_revision, "last_revision")?;
+            if let Some(edit) = latest_edit {
+                if !features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT_EDIT) {
                     return Err(ValidationError::new(
-                        "target",
-                        "target must be null or omitted when captured is false",
+                        "latest_edit",
+                        "latest_edit must be null or omitted when 'live_transcript_edit' feature is not active",
                     ));
                 }
-                if context.is_some() {
-                    return Err(ValidationError::new(
-                        "context",
-                        "context must be null or omitted when captured is false",
-                    ));
-                }
-                if !features.is_empty() {
-                    return Err(ValidationError::new(
-                        "features",
-                        "features must be empty when captured is false",
-                    ));
-                }
-            }
-            if let Some(app) = target {
-                validate_application_info(app)?;
-            }
-            if let Some(ctx) = context {
-                if !features.iter().any(|f| f == FEATURE_CONTEXT) {
-                    return Err(ValidationError::new(
-                        "context",
-                        "context must be null or omitted when 'context' feature is not active",
-                    ));
-                }
-                validate_dictation_context(ctx)?;
+                validate_live_transcript_edit(edit)?;
             }
         }
         ProviderEvent::Context { session, context } => {
@@ -755,6 +893,10 @@ pub fn validate_provider_event(event: &ProviderEvent) -> Result<(), ValidationEr
             if let Some(ctx) = context {
                 validate_dictation_context(ctx)?;
             }
+        }
+        ProviderEvent::LiveTranscriptEdit { session, edit } => {
+            validate_session_id(session)?;
+            validate_live_transcript_edit(edit)?;
         }
         ProviderEvent::EndRequested {
             session,
@@ -766,9 +908,13 @@ pub fn validate_provider_event(event: &ProviderEvent) -> Result<(), ValidationEr
         ProviderEvent::Finished {
             session,
             applied: _,
+            transcript,
             message,
         } => {
             validate_session_id(session)?;
+            if let Some(tx) = transcript {
+                validate_transcript(tx)?;
+            }
             if let Some(msg) = message {
                 validate_diagnostic_message(msg)?;
             }

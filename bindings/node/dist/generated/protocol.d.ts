@@ -20,6 +20,12 @@ export type LiveTranscript = {
     revision: number;
     stable: string;
     tentative: string;
+    acked_edit_revision?: number | null;
+};
+export type LiveTranscriptEdit = {
+    edit_revision: number;
+    base_revision: number;
+    text: string;
 };
 export type SessionPhase = "capturing" | "processing";
 export type ProviderStatus = {
@@ -40,14 +46,25 @@ export type SessionStatus = {
 export type Transcript = {
     text: string;
     submit: boolean;
+    acked_edit_revision?: number | null;
+};
+export type ContextItem = {
+    kind: string;
+    role?: string | null;
+    label?: string | null;
+    language?: string | null;
+    text: string;
 };
 export type DictationContext = {
     field_kind?: string | null;
+    language?: string | null;
     location?: string | null;
+    title?: string | null;
+    summary?: string | null;
     before_cursor?: string | null;
     selected?: string | null;
     after_cursor?: string | null;
-    surrounding?: string | null;
+    items?: Array<ContextItem> | null;
     vocabulary?: Array<string> | null;
 };
 export type ApiError = {
@@ -79,6 +96,7 @@ export type SessionSnapshot = {
     features: Array<string>;
     status: SessionStatus;
     latest_transcript?: LiveTranscript | null;
+    last_edit_revision?: number | null;
 };
 export type ActiveStatusReply = {
     active: boolean;
@@ -116,6 +134,10 @@ export type ConsumerRequest = {
      * Required on the wire even when `null` (clears context).
      */
     context: DictationContext | null;
+} | {
+    "op": "live_transcript_edit";
+    session: string;
+    edit: LiveTranscriptEdit;
 } | {
     "op": "end";
     session: string;
@@ -160,6 +182,10 @@ export type ConsumerCommand = {
      * Required on the wire even when `null` (clears context).
      */
     context: DictationContext | null;
+} | {
+    "op": "live_transcript_edit";
+    session: string;
+    edit: LiveTranscriptEdit;
 } | {
     "op": "end";
     session: string;
@@ -208,6 +234,7 @@ export type ConsumerEvent = {
     code: string;
     message?: string | null;
 };
+export type ProviderRole = "capture" | "processor";
 export type BeginReply = {
     session: string;
 };
@@ -216,6 +243,7 @@ export type ProviderRequest = {
     major: number;
     minor: number;
     name: string;
+    role?: ProviderRole | null;
     features?: Array<string>;
 } | {
     "op": "begin";
@@ -250,6 +278,7 @@ export type ProviderRequest = {
     "op": "complete";
     session: string;
     transcript: Transcript;
+    post_process?: boolean | null;
 } | {
     "op": "cancel";
     session: string;
@@ -263,6 +292,7 @@ export type ProviderCommand = {
     major: number;
     minor: number;
     name: string;
+    role?: ProviderRole | null;
     features?: Array<string>;
 } | {
     "op": "begin";
@@ -297,6 +327,7 @@ export type ProviderCommand = {
     "op": "complete";
     session: string;
     transcript: Transcript;
+    post_process?: boolean | null;
 } | {
     "op": "cancel";
     session: string;
@@ -310,6 +341,16 @@ export type ProviderEvent = {
     captured: boolean;
     target?: ApplicationInfo | null;
     context?: DictationContext | null;
+    features: Array<string>;
+} | {
+    "event": "process_session";
+    session: string;
+    transcript: Transcript;
+    last_revision: number;
+    captured: boolean;
+    target?: ApplicationInfo | null;
+    context?: DictationContext | null;
+    latest_edit?: LiveTranscriptEdit | null;
     features: Array<string>;
 } | {
     "event": "target_updated";
@@ -326,6 +367,10 @@ export type ProviderEvent = {
      */
     context: DictationContext | null;
 } | {
+    "event": "live_transcript_edit";
+    session: string;
+    edit: LiveTranscriptEdit;
+} | {
     "event": "end_requested";
     session: string;
     request_id: number;
@@ -333,6 +378,7 @@ export type ProviderEvent = {
     "event": "finished";
     session: string;
     applied: boolean;
+    transcript?: Transcript | null;
     message?: string | null;
 } | {
     "event": "ended";

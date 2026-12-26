@@ -218,7 +218,7 @@ pub unsafe extern "C" fn dictation_consumer_connect(
     }
 }
 
-/// Connect to the Provider endpoint and complete the DDP 0.1 `hello` handshake.
+/// Connect to the Provider endpoint (`role: "capture"`) and complete the DDP 0.1 `hello` handshake.
 /// `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
 /// A null `endpoint` selects the default discovery path.
 ///
@@ -247,6 +247,49 @@ pub unsafe extern "C" fn dictation_provider_connect(
         let provider = dictation_api::Provider::connect(name, features, endpoint.map(Path::new))
             .map_err(format_error)?;
         Ok::<dictation_api::Connection, String>(provider.connection().clone())
+    })();
+    match result {
+        Ok(connection) => Box::into_raw(Box::new(DictationConnection { connection })),
+        Err(e) => {
+            unsafe {
+                set_error(error, e);
+            }
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Connect to the Provider endpoint with `role: "processor"` and complete the DDP 0.1 `hello`
+/// handshake for a transcript post-processing stage.
+/// `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
+/// A null `endpoint` selects the default discovery path.
+///
+/// # Safety
+/// Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
+/// The optional `error` pointer must reference writable storage. Free returned strings with
+/// `dictation_string_free`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dictation_processor_connect(
+    name: *const c_char,
+    features_json: *const c_char,
+    endpoint: *const c_char,
+    error: *mut *mut c_char,
+) -> *mut DictationConnection {
+    unsafe {
+        clear_error(error);
+    }
+    let result = (|| {
+        let name = unsafe { text(name) }?;
+        let features = unsafe { parse_features_json(features_json) }?;
+        let endpoint = if endpoint.is_null() {
+            None
+        } else {
+            Some(unsafe { text(endpoint) }?)
+        };
+        let processor =
+            dictation_api::Provider::connect_processor(name, features, endpoint.map(Path::new))
+                .map_err(format_error)?;
+        Ok::<dictation_api::Connection, String>(processor.connection().clone())
     })();
     match result {
         Ok(connection) => Box::into_raw(Box::new(DictationConnection { connection })),

@@ -1,8 +1,8 @@
 //! DDP 0.1 Consumer protocol messages (`ddp-consumer.schema.json`, RFC §6).
 
 use crate::types::{
-    ApplicationInfo, DictationContext, EmptyOk, HelloReply, LiveTranscript, SessionStatus,
-    Transcript, VisualizationFrame, deserialize_required_nullable,
+    ApplicationInfo, DictationContext, EmptyOk, HelloReply, LiveTranscript, LiveTranscriptEdit,
+    SessionStatus, Transcript, VisualizationFrame, deserialize_required_nullable,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -16,6 +16,9 @@ pub struct SessionSnapshot {
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_transcript: Option<LiveTranscript>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(type = "number | null")]
+    pub last_edit_revision: Option<u64>,
 }
 
 /// Strict yes/no reply to `query_active` (RFC §6.3).
@@ -67,6 +70,10 @@ pub enum ConsumerRequest {
         /// Required on the wire even when `null` (clears context).
         context: Option<DictationContext>,
     },
+    LiveTranscriptEdit {
+        session: String,
+        edit: LiveTranscriptEdit,
+    },
     End {
         session: String,
     },
@@ -117,6 +124,10 @@ enum ConsumerRequestWire {
         #[serde(deserialize_with = "deserialize_required_nullable")]
         context: Option<DictationContext>,
     },
+    LiveTranscriptEdit {
+        session: String,
+        edit: LiveTranscriptEdit,
+    },
     End {
         session: String,
     },
@@ -158,6 +169,9 @@ impl<'de> Deserialize<'de> for ConsumerRequest {
             ConsumerRequestWire::QueryActive => Self::QueryActive,
             ConsumerRequestWire::Claim { context } => Self::Claim { context },
             ConsumerRequestWire::Context { session, context } => Self::Context { session, context },
+            ConsumerRequestWire::LiveTranscriptEdit { session, edit } => {
+                Self::LiveTranscriptEdit { session, edit }
+            }
             ConsumerRequestWire::End { session } => Self::End { session },
             ConsumerRequestWire::Ack {
                 session,

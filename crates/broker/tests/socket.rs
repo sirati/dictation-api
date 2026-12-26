@@ -1,9 +1,10 @@
 #![cfg(unix)]
 
 use dictation_api::{
-    ApplicationInfo, CORE_FEATURES, Consumer, ConsumerEvent, DictationContext, LiveTranscript,
-    Provider, ProviderEvent, ProviderStatus, SessionPhase, Transcript, VisualizationFrame,
-    load_endpoint,
+    ApplicationInfo, CORE_FEATURES, Consumer, ConsumerEvent, ContextItem, DictationContext,
+    FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT,
+    FEATURE_VISUALIZATION, LiveTranscript, LiveTranscriptEdit, Provider, ProviderEvent,
+    ProviderStatus, SessionPhase, Transcript, VisualizationFrame, load_endpoint,
 };
 use serde_json::{Value, json};
 use std::{
@@ -186,6 +187,7 @@ fn full_session_and_permissions_over_unix_ipc() {
                 revision: 1,
                 stable: "captured ".into(),
                 tentative: "text".into(),
+                acked_edit_revision: None,
             },
         )
         .unwrap();
@@ -218,6 +220,7 @@ fn full_session_and_permissions_over_unix_ipc() {
             Transcript {
                 text: "captured selection".into(),
                 submit: true,
+                acked_edit_revision: None,
             },
         )
         .unwrap();
@@ -414,6 +417,7 @@ fn idle_broker_causes_zero_wakeups() {
             Transcript {
                 text: "done".into(),
                 submit: false,
+                acked_edit_revision: None,
             },
         )
         .unwrap();
@@ -435,4 +439,231 @@ fn idle_broker_causes_zero_wakeups() {
         after, before,
         "idle broker woke up after active session completed"
     );
+}
+
+#[test]
+fn structured_context_live_edit_and_multi_processor_pipeline_over_unix_ipc() {
+    let home = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(home.path(), true);
+
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.rev2_editor".into(),
+            name: "Rev2 Editor".into(),
+            icon_png: None,
+        },
+        all_features(),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    assert!(consumer.has_feature(FEATURE_LIVE_TRANSCRIPT_EDIT));
+
+    // Capture provider without "context" or "live_transcript_edit" proves asymmetric storage for processors.
+    let capture = Provider::connect(
+        "Raw ASR",
+        vec![FEATURE_VISUALIZATION.into(), FEATURE_LIVE_TRANSCRIPT.into()],
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+
+    // Processor 1 & Processor 2 request all core features; Broker strips capture-only features.
+    let proc1 = Provider::connect_processor("Cleanup LLM", all_features(), Some(&broker.endpoint))
+        .unwrap();
+    assert!(!proc1.has_feature(FEATURE_VISUALIZATION));
+    assert!(!proc1.has_feature(FEATURE_END_INTENT));
+    assert!(proc1.has_feature(FEATURE_LIVE_TRANSCRIPT));
+    assert!(proc1.has_feature(FEATURE_LIVE_TRANSCRIPT_EDIT));
+    assert!(proc1.has_feature(FEATURE_CONTEXT));
+
+    let proc2 = Provider::connect_processor(
+        "Formatter LLM",
+        vec![FEATURE_LIVE_TRANSCRIPT.into(), FEATURE_CONTEXT.into()],
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "rev2_editor" }),
+    );
+
+    let session = capture.begin().unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer { session: s, .. } if s == session
+    ));
+
+    let snap = consumer
+        .accept(
+            &session,
+            Some(DictationContext {
+                field_kind: Some("code".into()),
+                language: Some("rust".into()),
+                title: Some("DDP Rev2".into()),
+                summary: Some("Testing processor chaining and live edits.".into()),
+                before_cursor: Some("fn reply() -> ".into()),
+                items: Some(vec![ContextItem {
+                    kind: "quoted_excerpt".into(),
+                    role: Some("assistant".into()),
+                    label: Some("Spec".into()),
+                    language: Some("markdown".into()),
+                    text: "Structured context flows to processors.".into(),
+                }]),
+                vocabulary: Some(vec!["DictationContext".into(), "LiveTranscriptEdit".into()]),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(snap.last_edit_revision, Some(0));
+
+    // Capture provider did NOT negotiate "context", so TargetUpdated omits it.
+    assert!(matches!(
+        event_provider(&capture),
+        ProviderEvent::TargetUpdated {
+            session: s,
+            captured: true,
+            context: None,
+            ..
+        } if s == session
+    ));
+
+    // Capture streams live transcript rev 1, Consumer edits inline (edit_revision 1).
+    capture
+        .live_transcript(
+            &session,
+            LiveTranscript {
+                revision: 1,
+                stable: "um ship ".into(),
+                tentative: "rfc draft".into(),
+                acked_edit_revision: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::LiveTranscript { transcript, .. } if transcript.revision == 1
+    ));
+
+    consumer
+        .live_transcript_edit(
+            &session,
+            LiveTranscriptEdit {
+                edit_revision: 1,
+                base_revision: 1,
+                text: "ship RFC-Draft".into(),
+            },
+        )
+        .unwrap();
+
+    // Capture completes -> Processor 1 receives ProcessSession with stored context & latest_edit!
+    capture
+        .complete(
+            &session,
+            Transcript {
+                text: "um ship rfc draft".into(),
+                submit: false,
+                acked_edit_revision: None,
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Status { status, .. }
+            if status.phase == SessionPhase::Processing && status.code.as_deref() == Some("formatting")
+    ));
+
+    match event_provider(&proc1) {
+        ProviderEvent::ProcessSession {
+            session: s,
+            transcript,
+            last_revision,
+            captured,
+            target,
+            context,
+            latest_edit,
+            features,
+        } => {
+            assert_eq!(s, session);
+            assert_eq!(transcript.text, "um ship rfc draft");
+            assert_eq!(last_revision, 1);
+            assert!(captured);
+            assert_eq!(target.as_ref().unwrap().id, "org.test.rev2_editor");
+            let ctx = context.expect("structured context forwarded to proc1");
+            assert_eq!(ctx.title.as_deref(), Some("DDP Rev2"));
+            assert_eq!(ctx.items.as_ref().unwrap().len(), 1);
+            let edit = latest_edit.expect("latest_edit forwarded to proc1");
+            assert_eq!(edit.edit_revision, 1);
+            assert_eq!(edit.text, "ship RFC-Draft");
+            assert!(features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT_EDIT));
+        }
+        other => panic!("expected ProcessSession on proc1, got {other:?}"),
+    }
+
+    // Processor 1 streams rev 2 acknowledging edit 1, then completes -> advances to Processor 2.
+    proc1
+        .live_transcript(
+            &session,
+            LiveTranscript {
+                revision: 2,
+                stable: "Ship RFC-Draft".into(),
+                tentative: "".into(),
+                acked_edit_revision: Some(1),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::LiveTranscript { transcript, .. }
+            if transcript.revision == 2 && transcript.acked_edit_revision == Some(1)
+    ));
+
+    proc1
+        .complete(
+            &session,
+            Transcript {
+                text: "Ship RFC-Draft.".into(),
+                submit: false,
+                acked_edit_revision: Some(1),
+            },
+        )
+        .unwrap();
+
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Status { status, .. }
+            if status.phase == SessionPhase::Processing && status.code.as_deref() == Some("formatting")
+    ));
+    assert!(matches!(
+        event_provider(&proc2),
+        ProviderEvent::ProcessSession {
+            session: s,
+            transcript,
+            last_revision: 2,
+            latest_edit: None,
+            ..
+        } if s == session && transcript.text == "Ship RFC-Draft."
+    ));
+
+    // Processor 2 crashes (disconnects) AND Capture disconnects -> fail-safe fallback delivers proc1's transcript!
+    proc2.close().unwrap();
+    drop(proc2);
+
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Transcript { session: s, transcript }
+            if s == session
+                && transcript.text == "Ship RFC-Draft."
+                && transcript.acked_edit_revision == Some(1)
+    ));
+    consumer.ack(&session, true, None).unwrap();
+    assert!(matches!(
+        event_provider(&capture),
+        ProviderEvent::Finished {
+            session: s,
+            applied: true,
+            transcript: None,
+            ..
+        } if s == session
+    ));
 }

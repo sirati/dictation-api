@@ -25,6 +25,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             .nth(1)
                             .unwrap_or_else(|| "Hello from dictation".into()),
                         submit: false,
+                        acked_edit_revision: None,
                     },
                 )?;
             }

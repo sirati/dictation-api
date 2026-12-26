@@ -15,18 +15,21 @@ pub use consumer::{
     SessionSnapshot,
 };
 pub use png::{PngMetadata, decode_base64, encode_base64, encode_png_base64, validate_png_bytes};
-pub use provider::{BeginReply, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest};
+pub use provider::{
+    BeginReply, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest, ProviderRole,
+};
 pub use types::{
-    ApiError, ApplicationInfo, DictationContext, DisconnectedEvent, EmptyOk, EndedEvent, Endpoint,
-    ErrorResponse, HelloReply, LiveTranscript, ProviderStatus, Role, SessionPhase, SessionStatus,
-    Transcript, Transport, VisualizationFrame,
+    ApiError, ApplicationInfo, ContextItem, DictationContext, DisconnectedEvent, EmptyOk,
+    EndedEvent, Endpoint, ErrorResponse, HelloReply, LiveTranscript, LiveTranscriptEdit,
+    ProviderStatus, Role, SessionPhase, SessionStatus, Transcript, Transport, VisualizationFrame,
 };
 pub use validation::{
     ValidationError, intersect_features, validate_application_info, validate_consumer_event,
-    validate_consumer_request, validate_context_text, validate_diagnostic_message,
-    validate_dictation_context, validate_endpoint, validate_extension_id, validate_feature_id,
-    validate_feature_list, validate_icon_png, validate_live_transcript,
-    validate_non_empty_identifier, validate_normalized_unit, validate_open_code,
+    validate_consumer_request, validate_context_item, validate_context_text,
+    validate_diagnostic_message, validate_dictation_context, validate_endpoint,
+    validate_extension_id, validate_feature_id, validate_feature_list, validate_icon_png,
+    validate_live_transcript, validate_live_transcript_edit, validate_non_empty_identifier,
+    validate_non_negative_safe_int, validate_normalized_unit, validate_open_code,
     validate_positive_safe_int, validate_provider_event, validate_provider_request,
     validate_provider_status, validate_session_id, validate_session_status, validate_transcript,
     validate_visualization_frame,
@@ -44,10 +47,12 @@ pub fn export_typescript(directory: &std::path::Path) -> Result<(), Box<dyn std:
         ApplicationInfo::decl(),
         VisualizationFrame::decl(),
         LiveTranscript::decl(),
+        LiveTranscriptEdit::decl(),
         SessionPhase::decl(),
         ProviderStatus::decl(),
         SessionStatus::decl(),
         Transcript::decl(),
+        ContextItem::decl(),
         DictationContext::decl(),
         ApiError::decl(),
         HelloReply::decl(),
@@ -62,6 +67,7 @@ pub fn export_typescript(directory: &std::path::Path) -> Result<(), Box<dyn std:
         ConsumerCommand::decl(),
         ConsumerReply::decl(),
         ConsumerEvent::decl(),
+        ProviderRole::decl(),
         BeginReply::decl(),
         ProviderRequest::decl(),
         ProviderCommand::decl(),
@@ -119,8 +125,34 @@ mod tests {
         assert_eq!(MAX_VISUALIZATION_BANDS, 16);
         assert_eq!(MAX_VISUALIZATION_HZ, 30);
         assert_eq!(MAX_CONTEXT_TEXT_BYTES, 4096);
+        assert_eq!(MAX_CONTEXT_ITEMS, 32);
+        assert_eq!(MAX_CONTEXT_TOTAL_BYTES, 65_536);
         assert_eq!(MAX_CONTEXT_VOCABULARY, 128);
         assert_eq!(MAX_FEATURES, 64);
+        assert_eq!(
+            CORE_FEATURES,
+            &[
+                FEATURE_VISUALIZATION,
+                FEATURE_LIVE_TRANSCRIPT,
+                FEATURE_LIVE_TRANSCRIPT_EDIT,
+                FEATURE_END_INTENT,
+                FEATURE_CONTEXT,
+            ]
+        );
+        assert_eq!(
+            PROCESSING_FEATURES,
+            &[
+                FEATURE_LIVE_TRANSCRIPT,
+                FEATURE_LIVE_TRANSCRIPT_EDIT,
+                FEATURE_CONTEXT,
+            ]
+        );
+        assert_eq!(field_kinds::COMMENT, "comment");
+        assert_eq!(context_item_kinds::SURROUNDING_BEFORE, "surrounding_before");
+        assert_eq!(context_item_kinds::SURROUNDING_AFTER, "surrounding_after");
+        assert_eq!(context_item_kinds::CONVERSATION_TURN, "conversation_turn");
+        assert_eq!(context_item_kinds::QUOTED_EXCERPT, "quoted_excerpt");
+        assert_eq!(context_item_kinds::REFERENCE, "reference");
         assert_eq!(HELLO_TIMEOUT_MS, 5_000);
         assert_eq!(START_TIMEOUT_MS, 5_000);
         assert_eq!(OFFER_TIMEOUT_MS, 5_000);
@@ -588,6 +620,482 @@ mod tests {
             ts.contains("context: DictationContext | null"),
             "missing required nullable context in protocol.ts:\n{ts}"
         );
+        assert!(ts.contains("export type ContextItem"));
+        assert!(ts.contains("export type LiveTranscriptEdit"));
+        assert!(ts.contains("export type ProviderRole"));
+        assert!(ts.contains("process_session"));
+        assert!(ts.contains("live_transcript_edit"));
+        assert!(ts.contains("acked_edit_revision"));
+        assert!(ts.contains("last_edit_revision"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_dictation_context_and_bounds() {
+        let valid = DictationContext {
+            field_kind: Some(field_kinds::COMMENT.into()),
+            language: Some("rust".into()),
+            location: Some("Thread: dictation".into()),
+            title: Some("DDP 0.1 Revision".into()),
+            summary: Some("Structured context and processor chaining.".into()),
+            before_cursor: Some("Please clarify ".into()),
+            selected: Some(String::new()),
+            after_cursor: Some(String::new()),
+            items: Some(vec![
+                ContextItem {
+                    kind: context_item_kinds::CONVERSATION_TURN.into(),
+                    role: Some("assistant".into()),
+                    label: None,
+                    language: None,
+                    text: "At most one capturing session at a time.".into(),
+                },
+                ContextItem {
+                    kind: context_item_kinds::QUOTED_EXCERPT.into(),
+                    role: Some("assistant".into()),
+                    label: Some("Quoted passage".into()),
+                    language: Some("markdown".into()),
+                    text: "one capturing session".into(),
+                },
+            ]),
+            vocabulary: Some(vec!["DictationContext".into(), "LiveTranscriptEdit".into()]),
+        };
+        assert!(validate_dictation_context(&valid).is_ok());
+
+        // Serialization omits None optional fields on ContextItem and DictationContext
+        let json = serde_json::to_string(&valid).unwrap();
+        assert!(!json.contains("surrounding"));
+        let roundtrip: DictationContext = serde_json::from_str(&json).unwrap();
+        assert_eq!(roundtrip, valid);
+
+        // Invalid language / title / item kind / item role / item label / item language rejected
+        assert!(
+            validate_dictation_context(&DictationContext {
+                language: Some("Rust".into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_dictation_context(&DictationContext {
+                title: Some(String::new()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            validate_context_item(&ContextItem {
+                kind: "BadKind".into(),
+                role: None,
+                label: None,
+                language: None,
+                text: "ok".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_context_item(&ContextItem {
+                kind: context_item_kinds::REFERENCE.into(),
+                role: Some(String::new()),
+                label: None,
+                language: None,
+                text: "ok".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_context_item(&ContextItem {
+                kind: context_item_kinds::REFERENCE.into(),
+                role: None,
+                label: Some("bad\nlabel".into()),
+                language: None,
+                text: "ok".into(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_context_item(&ContextItem {
+                kind: context_item_kinds::REFERENCE.into(),
+                role: None,
+                label: None,
+                language: Some("bad-lang".into()),
+                text: "ok".into(),
+            })
+            .is_err()
+        );
+
+        // MAX_CONTEXT_ITEMS (32) boundary
+        let make_item = |text: String| ContextItem {
+            kind: context_item_kinds::REFERENCE.into(),
+            role: None,
+            label: None,
+            language: None,
+            text,
+        };
+        let ok_items = DictationContext {
+            items: Some((0..MAX_CONTEXT_ITEMS).map(|_| make_item("x".into())).collect()),
+            ..Default::default()
+        };
+        assert!(validate_dictation_context(&ok_items).is_ok());
+
+        let too_many_items = DictationContext {
+            items: Some(
+                (0..=MAX_CONTEXT_ITEMS)
+                    .map(|_| make_item("x".into()))
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        assert!(validate_dictation_context(&too_many_items).is_err());
+
+        // MAX_CONTEXT_TOTAL_BYTES (65536) boundary across summary + cursor fields + items[].text
+        // 16 * 4096 = 65536 bytes exact: 4 top-level fields (4 * 4096) + 12 items (12 * 4096) = 65536
+        let chunk = "a".repeat(MAX_CONTEXT_TEXT_BYTES);
+        let exact_total = DictationContext {
+            summary: Some(chunk.clone()),
+            before_cursor: Some(chunk.clone()),
+            selected: Some(chunk.clone()),
+            after_cursor: Some(chunk.clone()),
+            items: Some((0..12).map(|_| make_item(chunk.clone())).collect()),
+            ..Default::default()
+        };
+        assert!(validate_dictation_context(&exact_total).is_ok());
+
+        // Adding 1 more byte in an item exceeds MAX_CONTEXT_TOTAL_BYTES
+        let mut over_total = exact_total;
+        over_total
+            .items
+            .as_mut()
+            .unwrap()
+            .push(make_item("b".into()));
+        assert!(validate_dictation_context(&over_total).is_err());
+
+        // Multi-byte UTF-8 counts bytes, not chars, toward MAX_CONTEXT_TOTAL_BYTES
+        let utf8_chunk = "😀".repeat(1024); // 4096 UTF-8 bytes
+        let utf8_over = DictationContext {
+            items: Some((0..17).map(|_| make_item(utf8_chunk.clone())).collect()),
+            ..Default::default()
+        };
+        assert!(validate_dictation_context(&utf8_over).is_err());
+    }
+
+    #[test]
+    fn live_transcript_edit_and_acked_edit_revision() {
+        // Consumer live_transcript_edit wire round-trip
+        let edit = LiveTranscriptEdit {
+            edit_revision: 1,
+            base_revision: 0,
+            text: "edited text".into(),
+        };
+        let req = ConsumerRequest::LiveTranscriptEdit {
+            session: "s-1".into(),
+            edit: edit.clone(),
+        };
+        let encoded = encode_command(12, &req).unwrap();
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.op, "live_transcript_edit");
+        assert_eq!(raw.parse_consumer_request().unwrap(), req);
+
+        // edit_revision must be 1..=MAX_SAFE_INT; base_revision must be 0..=MAX_SAFE_INT
+        assert!(validate_live_transcript_edit(&edit).is_ok());
+        assert!(
+            validate_live_transcript_edit(&LiveTranscriptEdit {
+                edit_revision: 0,
+                base_revision: 0,
+                text: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_live_transcript_edit(&LiveTranscriptEdit {
+                edit_revision: MAX_SAFE_INT + 1,
+                base_revision: 0,
+                text: String::new(),
+            })
+            .is_err()
+        );
+        assert!(
+            validate_live_transcript_edit(&LiveTranscriptEdit {
+                edit_revision: 1,
+                base_revision: MAX_SAFE_INT + 1,
+                text: String::new(),
+            })
+            .is_err()
+        );
+
+        // NonNegativeSafeInt helper bounds
+        assert!(validate_non_negative_safe_int(0, "x").is_ok());
+        assert!(validate_non_negative_safe_int(MAX_SAFE_INT, "x").is_ok());
+        assert!(validate_non_negative_safe_int(MAX_SAFE_INT + 1, "x").is_err());
+
+        // acked_edit_revision on LiveTranscript and Transcript
+        let live_ok = LiveTranscript {
+            revision: 3,
+            stable: "hello ".into(),
+            tentative: "world".into(),
+            acked_edit_revision: Some(0),
+        };
+        assert!(validate_live_transcript(&live_ok).is_ok());
+        let live_bad = LiveTranscript {
+            acked_edit_revision: Some(MAX_SAFE_INT + 1),
+            ..live_ok
+        };
+        assert!(validate_live_transcript(&live_bad).is_err());
+
+        let tx_ok = Transcript {
+            text: "hello".into(),
+            submit: false,
+            acked_edit_revision: Some(5),
+        };
+        assert!(validate_transcript(&tx_ok).is_ok());
+        let tx_bad = Transcript {
+            acked_edit_revision: Some(MAX_SAFE_INT + 1),
+            ..tx_ok
+        };
+        assert!(validate_transcript(&tx_bad).is_err());
+
+        // SessionSnapshot last_edit_revision serialization skips None and preserves Some
+        let snap = SessionSnapshot {
+            session: "s-1".into(),
+            provider: "ASR".into(),
+            features: vec![FEATURE_LIVE_TRANSCRIPT.into(), FEATURE_LIVE_TRANSCRIPT_EDIT.into()],
+            status: SessionStatus::initial_capturing(),
+            latest_transcript: None,
+            last_edit_revision: None,
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(!snap_json.contains("last_edit_revision"));
+        let snap_with_rev = SessionSnapshot {
+            last_edit_revision: Some(4),
+            ..snap
+        };
+        let snap_with_rev_json = serde_json::to_string(&snap_with_rev).unwrap();
+        assert!(snap_with_rev_json.contains(r#""last_edit_revision":4"#));
+        assert_eq!(
+            serde_json::from_str::<SessionSnapshot>(&snap_with_rev_json).unwrap(),
+            snap_with_rev
+        );
+    }
+
+    #[test]
+    fn provider_role_post_process_and_null_rejection() {
+        // Default ProviderRole is Capture
+        assert_eq!(ProviderRole::default(), ProviderRole::Capture);
+
+        // hello without role -> role is None
+        let hello_default = br#"{"id":1,"op":"hello","major":0,"minor":1,"name":"ASR"}"#;
+        let raw = parse_raw_command(hello_default).unwrap();
+        assert!(matches!(
+            raw.parse_provider_request().unwrap(),
+            ProviderRequest::Hello { role: None, .. }
+        ));
+
+        // hello with role: "capture" and role: "processor"
+        let hello_capture =
+            br#"{"id":1,"op":"hello","major":0,"minor":1,"name":"ASR","role":"capture"}"#;
+        assert!(matches!(
+            parse_raw_command(hello_capture)
+                .unwrap()
+                .parse_provider_request()
+                .unwrap(),
+            ProviderRequest::Hello {
+                role: Some(ProviderRole::Capture),
+                ..
+            }
+        ));
+
+        let hello_processor = br#"{"id":1,"op":"hello","major":0,"minor":1,"name":"LLM","role":"processor","features":["live_transcript","context"]}"#;
+        assert!(matches!(
+            parse_raw_command(hello_processor)
+                .unwrap()
+                .parse_provider_request()
+                .unwrap(),
+            ProviderRequest::Hello {
+                role: Some(ProviderRole::Processor),
+                ..
+            }
+        ));
+
+        // Explicit "role": null MUST be rejected (both via parse_provider_request and serde directly)
+        let hello_null_role =
+            br#"{"id":1,"op":"hello","major":0,"minor":1,"name":"ASR","role":null}"#;
+        assert!(matches!(
+            parse_raw_command(hello_null_role)
+                .unwrap()
+                .parse_provider_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+        assert!(serde_json::from_slice::<ProviderCommand>(hello_null_role).is_err());
+
+        // Unknown role value rejected
+        let hello_bad_role =
+            br#"{"id":1,"op":"hello","major":0,"minor":1,"name":"ASR","role":"hybrid"}"#;
+        assert!(matches!(
+            parse_raw_command(hello_bad_role)
+                .unwrap()
+                .parse_provider_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+
+        // complete without post_process -> post_process is None
+        let comp_default =
+            br#"{"id":2,"op":"complete","session":"s-1","transcript":{"text":"hi"}}"#;
+        assert!(matches!(
+            parse_raw_command(comp_default)
+                .unwrap()
+                .parse_provider_request()
+                .unwrap(),
+            ProviderRequest::Complete {
+                post_process: None,
+                ..
+            }
+        ));
+
+        // complete with post_process: false / true
+        let comp_false = br#"{"id":2,"op":"complete","session":"s-1","transcript":{"text":"hi"},"post_process":false}"#;
+        assert!(matches!(
+            parse_raw_command(comp_false)
+                .unwrap()
+                .parse_provider_request()
+                .unwrap(),
+            ProviderRequest::Complete {
+                post_process: Some(false),
+                ..
+            }
+        ));
+
+        // Explicit "post_process": null MUST be rejected (both via parse_provider_request and serde directly)
+        let comp_null = br#"{"id":2,"op":"complete","session":"s-1","transcript":{"text":"hi"},"post_process":null}"#;
+        assert!(matches!(
+            parse_raw_command(comp_null)
+                .unwrap()
+                .parse_provider_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+        assert!(serde_json::from_slice::<ProviderCommand>(comp_null).is_err());
+    }
+
+    #[test]
+    fn provider_process_session_live_edit_and_finished_transcript() {
+        assert!(ProviderEvent::is_known_event_name("process_session"));
+        assert!(ProviderEvent::is_known_event_name("live_transcript_edit"));
+
+        let proc_ev = ProviderEvent::ProcessSession {
+            session: "s-42".into(),
+            transcript: Transcript {
+                text: "um ship the draft".into(),
+                submit: false,
+                acked_edit_revision: Some(1),
+            },
+            last_revision: 3,
+            captured: true,
+            target: Some(ApplicationInfo {
+                id: "org.example.editor".into(),
+                name: "Editor".into(),
+                icon_png: None,
+            }),
+            context: Some(DictationContext {
+                field_kind: Some(field_kinds::PROMPT.into()),
+                title: Some("DDP 0.1".into()),
+                ..Default::default()
+            }),
+            latest_edit: Some(LiveTranscriptEdit {
+                edit_revision: 1,
+                base_revision: 3,
+                text: "ship the RFC-Draft".into(),
+            }),
+            features: vec![
+                FEATURE_LIVE_TRANSCRIPT.into(),
+                FEATURE_LIVE_TRANSCRIPT_EDIT.into(),
+                FEATURE_CONTEXT.into(),
+            ],
+        };
+        assert!(validate_provider_event(&proc_ev).is_ok());
+
+        let encoded = encode_event(&proc_ev).unwrap();
+        let decoded: ProviderEvent =
+            serde_json::from_slice(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(decoded, proc_ev);
+
+        // latest_edit without live_transcript_edit feature MUST fail validation
+        let mut bad_latest_edit = proc_ev.clone();
+        if let ProviderEvent::ProcessSession {
+            ref mut features, ..
+        } = bad_latest_edit
+        {
+            *features = vec![FEATURE_LIVE_TRANSCRIPT.into(), FEATURE_CONTEXT.into()];
+        }
+        assert!(validate_provider_event(&bad_latest_edit).is_err());
+
+        // last_revision > MAX_SAFE_INT MUST fail validation
+        let mut bad_last_rev = proc_ev.clone();
+        if let ProviderEvent::ProcessSession {
+            ref mut last_revision,
+            ..
+        } = bad_last_rev
+        {
+            *last_revision = MAX_SAFE_INT + 1;
+        }
+        assert!(validate_provider_event(&bad_last_rev).is_err());
+
+        // Uncaptured process_session with empty features and no target/context/latest_edit succeeds
+        let uncaptured_proc = ProviderEvent::ProcessSession {
+            session: "s-42".into(),
+            transcript: Transcript {
+                text: "raw".into(),
+                submit: false,
+                acked_edit_revision: None,
+            },
+            last_revision: 0,
+            captured: false,
+            target: None,
+            context: None,
+            latest_edit: None,
+            features: vec![],
+        };
+        assert!(validate_provider_event(&uncaptured_proc).is_ok());
+
+        // ProviderEvent::LiveTranscriptEdit round-trip and validation
+        let edit_ev = ProviderEvent::LiveTranscriptEdit {
+            session: "s-42".into(),
+            edit: LiveTranscriptEdit {
+                edit_revision: 2,
+                base_revision: 3,
+                text: "ship it".into(),
+            },
+        };
+        assert!(validate_provider_event(&edit_ev).is_ok());
+        let encoded = encode_event(&edit_ev).unwrap();
+        let decoded: ProviderEvent =
+            serde_json::from_slice(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(decoded, edit_ev);
+
+        // ProviderEvent::Finished with optional transcript validated
+        let fin_ok = ProviderEvent::Finished {
+            session: "s-42".into(),
+            applied: false,
+            transcript: Some(Transcript {
+                text: "Refined text.".into(),
+                submit: false,
+                acked_edit_revision: None,
+            }),
+            message: None,
+        };
+        assert!(validate_provider_event(&fin_ok).is_ok());
+        let encoded = encode_event(&fin_ok).unwrap();
+        let decoded: ProviderEvent =
+            serde_json::from_slice(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(decoded, fin_ok);
+
+        let fin_bad = ProviderEvent::Finished {
+            session: "s-42".into(),
+            applied: false,
+            transcript: Some(Transcript {
+                text: String::new(),
+                submit: false,
+                acked_edit_revision: None,
+            }),
+            message: None,
+        };
+        assert!(validate_provider_event(&fin_bad).is_err());
     }
 }

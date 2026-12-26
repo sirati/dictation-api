@@ -36,6 +36,7 @@ enum CoalesceKey {
     Visualization(String),
     LiveTranscript(String),
     ProviderContext(String),
+    ProviderLiveTranscriptEdit(String),
 }
 
 struct OutboundFrame {
@@ -91,11 +92,15 @@ impl OutboundQueue {
         Ok(())
     }
 
-    fn purge_provider_context(&self, session: &str) {
+    fn purge_provider_session_updates(&self, session: &str) {
         let mut inner = self.inner.lock().unwrap();
-        inner
-            .entries
-            .retain(|entry| !matches!(&entry.coalesce, Some(CoalesceKey::ProviderContext(s)) if s == session));
+        inner.entries.retain(|entry| {
+            !matches!(
+                &entry.coalesce,
+                Some(CoalesceKey::ProviderContext(s) | CoalesceKey::ProviderLiveTranscriptEdit(s))
+                    if s == session
+            )
+        });
     }
 
     fn close_graceful(&self, final_frame: Option<Vec<u8>>) {
@@ -196,6 +201,9 @@ impl State {
                     ProviderEvent::Context { session, .. } => {
                         Some(CoalesceKey::ProviderContext(session.clone()))
                     }
+                    ProviderEvent::LiveTranscriptEdit { session, .. } => {
+                        Some(CoalesceKey::ProviderLiveTranscriptEdit(session.clone()))
+                    }
                     _ => None,
                 };
                 if let Ok(bytes) = encode_event(&event) {
@@ -204,7 +212,7 @@ impl State {
             }
             CoreAction::PurgeProviderContext { conn, session } => {
                 if let Some(handle) = self.writers.get(&conn) {
-                    handle.queue.purge_provider_context(&session);
+                    handle.queue.purge_provider_session_updates(&session);
                 }
             }
             CoreAction::CloseConnection { conn, reason } => {
@@ -1539,4 +1547,65 @@ pub fn run(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
     shutdown.wait_for_exit();
     drop(lock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outbound_queue_coalesces_live_edits_and_purges_session_updates_on_claim() {
+        let queue = OutboundQueue::new();
+
+        queue
+            .try_push(OutboundFrame {
+                bytes: b"ctx-1".to_vec(),
+                coalesce: Some(CoalesceKey::ProviderContext("s-1".into())),
+            })
+            .unwrap();
+        queue
+            .try_push(OutboundFrame {
+                bytes: b"edit-1".to_vec(),
+                coalesce: Some(CoalesceKey::ProviderLiveTranscriptEdit("s-1".into())),
+            })
+            .unwrap();
+        queue
+            .try_push(OutboundFrame {
+                bytes: b"other-edit".to_vec(),
+                coalesce: Some(CoalesceKey::ProviderLiveTranscriptEdit("s-2".into())),
+            })
+            .unwrap();
+        queue
+            .try_push(OutboundFrame {
+                bytes: b"edit-2".to_vec(),
+                coalesce: Some(CoalesceKey::ProviderLiveTranscriptEdit("s-1".into())),
+            })
+            .unwrap();
+        queue
+            .try_push(OutboundFrame {
+                bytes: b"control".to_vec(),
+                coalesce: None,
+            })
+            .unwrap();
+
+        // Coalescing replaced edit-1 with edit-2 while preserving ctx-1, s-2's edit, and control.
+        assert_eq!(queue.inner.lock().unwrap().entries.len(), 4);
+
+        // Purging s-1 drops both s-1's Context and s-1's LiveTranscriptEdit, keeping s-2 and control.
+        queue.purge_provider_session_updates("s-1");
+        queue.close_graceful(Some(b"target-updated".to_vec()));
+
+        let mut drained = Vec::new();
+        while let PopResult::Frame(bytes) = queue.pop() {
+            drained.push(bytes);
+        }
+        assert_eq!(
+            drained,
+            vec![
+                b"other-edit".to_vec(),
+                b"control".to_vec(),
+                b"target-updated".to_vec()
+            ]
+        );
+    }
 }

@@ -156,6 +156,7 @@ impl RawCommand {
                 | "query_active"
                 | "claim"
                 | "context"
+                | "live_transcript_edit"
                 | "end"
                 | "ack"
                 | "cancel"
@@ -185,6 +186,16 @@ impl RawCommand {
                 | "cancel"
         ) {
             return Err(CommandParseError::UnsupportedOperation(self.op.clone()));
+        }
+        if self.op == "hello" && matches!(self.payload.get("role"), Some(Value::Null)) {
+            return Err(CommandParseError::InvalidArgument(
+                "role: must be 'capture' or 'processor', not null".into(),
+            ));
+        }
+        if self.op == "complete" && matches!(self.payload.get("post_process"), Some(Value::Null)) {
+            return Err(CommandParseError::InvalidArgument(
+                "post_process: must be a boolean, not null".into(),
+            ));
         }
         let req: ProviderRequest = serde_json::from_value(Value::Object(self.payload.clone()))
             .map_err(|e| CommandParseError::InvalidArgument(e.to_string()))?;

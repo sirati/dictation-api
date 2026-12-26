@@ -1,8 +1,9 @@
-import type { ApplicationInfo, ConsumerEvent, DictationContext, EndReply, LiveTranscript, ProviderEvent, ProviderStatus, Role, SessionSnapshot, Transcript, VisualizationFrame } from '../generated/protocol.js';
-export type { ActiveStatusReply, ApiError, ApplicationInfo, BeginReply, ConsumerCommand, ConsumerEvent, ConsumerReply, ConsumerRequest, DictationContext, DisconnectedEvent, EmptyOk, EndReply, EndedEvent, Endpoint, ErrorResponse, HelloReply, LiveTranscript, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest, ProviderStatus, Role, SessionPhase, SessionSnapshot, SessionStatus, Transcript, Transport, VisualizationFrame, } from '../generated/protocol.js';
+import type { ApplicationInfo, ConsumerEvent, DictationContext, EndReply, LiveTranscript, LiveTranscriptEdit, ProviderEvent, ProviderRole, ProviderStatus, Role, SessionSnapshot, Transcript, VisualizationFrame } from '../generated/protocol.js';
+export type { ActiveStatusReply, ApiError, ApplicationInfo, BeginReply, ConsumerCommand, ConsumerEvent, ConsumerReply, ConsumerRequest, ContextItem, DictationContext, DisconnectedEvent, EmptyOk, EndReply, EndedEvent, Endpoint, ErrorResponse, HelloReply, LiveTranscript, LiveTranscriptEdit, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest, ProviderRole, ProviderStatus, Role, SessionPhase, SessionSnapshot, SessionStatus, Transcript, Transport, VisualizationFrame, } from '../generated/protocol.js';
 export declare const PROTOCOL_MAJOR: 0;
 export declare const PROTOCOL_MINOR: 1;
-export declare const CORE_FEATURES: readonly ["visualization", "live_transcript", "end_intent", "context"];
+export declare const CORE_FEATURES: readonly ['visualization', 'live_transcript', 'live_transcript_edit', 'end_intent', 'context'];
+export declare const PROCESSING_FEATURES: readonly ['live_transcript', 'live_transcript_edit', 'context'];
 export declare class DictationError extends Error {
     readonly code: string;
     constructor(code: string, message: string);
@@ -24,6 +25,9 @@ export interface ConnectOptions {
     socketPath?: string;
     features?: readonly string[];
 }
+export type ProviderConnectOptions = ConnectOptions & {
+    role?: ProviderRole;
+};
 /** Low-level local IPC connection to the Broker's Consumer or Provider endpoint. */
 export declare class Connection {
     private readonly connection;
@@ -51,6 +55,7 @@ export declare class Consumer extends Connection {
     queryActive(): Promise<boolean>;
     claim(context?: DictationContext | null): Promise<SessionSnapshot>;
     context(session: string, context: DictationContext | null): Promise<void>;
+    liveTranscriptEdit(session: string, edit: LiveTranscriptEdit): Promise<void>;
     end(session: string): Promise<EndReply>;
     ack(session: string, applied: boolean, message?: string | null): Promise<void>;
     cancel(session: string, code?: string | null, message?: string | null): Promise<void>;
@@ -59,12 +64,14 @@ export declare class Consumer extends Connection {
 }
 /** High-level DDP 0.1 Provider client (performs `hello` on `connect`). */
 export declare class Provider extends Connection {
+    readonly role: ProviderRole;
     private _protocolMinor;
     private _features;
-    protected constructor(options?: ConnectOptions);
+    protected constructor(options?: ProviderConnectOptions);
     get protocolMinor(): number;
     get features(): readonly string[];
-    static connect(name: string, options?: ConnectOptions): Promise<Provider>;
+    static connect(name: string, options?: ProviderConnectOptions): Promise<Provider>;
+    static connectProcessor(name: string, options?: ConnectOptions): Promise<Provider>;
     hasFeature(feature: string): boolean;
     begin(): Promise<string>;
     startResult(session: string, accepted: boolean, message?: string | null): Promise<void>;
@@ -73,7 +80,9 @@ export declare class Provider extends Connection {
     status(session: string, status: ProviderStatus): Promise<void>;
     heartbeat(session: string): Promise<void>;
     resolveEnd(session: string, requestId: number, accepted: boolean, code?: string | null, message?: string | null): Promise<void>;
-    complete(session: string, transcript: Transcript): Promise<void>;
+    complete(session: string, transcript: Transcript, options?: {
+        postProcess?: boolean;
+    }): Promise<void>;
     cancel(session: string, code?: string | null, message?: string | null): Promise<void>;
     nextEvent(timeoutMs?: number): Promise<ProviderEvent | null>;
     events(): AsyncGenerator<ProviderEvent>;

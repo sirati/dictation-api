@@ -9,7 +9,9 @@ import type {
   EndReply,
   HelloReply,
   LiveTranscript,
+  LiveTranscriptEdit,
   ProviderEvent,
+  ProviderRole,
   ProviderStatus,
   Role,
   SessionSnapshot,
@@ -26,6 +28,7 @@ export type {
   ConsumerEvent,
   ConsumerReply,
   ConsumerRequest,
+  ContextItem,
   DictationContext,
   DisconnectedEvent,
   EmptyOk,
@@ -35,10 +38,12 @@ export type {
   ErrorResponse,
   HelloReply,
   LiveTranscript,
+  LiveTranscriptEdit,
   ProviderCommand,
   ProviderEvent,
   ProviderReply,
   ProviderRequest,
+  ProviderRole,
   ProviderStatus,
   Role,
   SessionPhase,
@@ -57,7 +62,14 @@ export const PROTOCOL_MINOR = 1 as const;
 export const CORE_FEATURES = [
   'visualization',
   'live_transcript',
+  'live_transcript_edit',
   'end_intent',
+  'context',
+] as const;
+
+export const PROCESSING_FEATURES = [
+  'live_transcript',
+  'live_transcript_edit',
   'context',
 ] as const;
 
@@ -78,8 +90,10 @@ const CONSUMER_EVENT_NAMES = new Set<string>([
 
 const PROVIDER_EVENT_NAMES = new Set<string>([
   'start_session',
+  'process_session',
   'target_updated',
   'context',
+  'live_transcript_edit',
   'end_requested',
   'finished',
   'ended',
@@ -170,6 +184,10 @@ export interface ConnectOptions {
   socketPath?: string;
   features?: readonly string[];
 }
+
+export type ProviderConnectOptions = ConnectOptions & {
+  role?: ProviderRole;
+};
 
 /** Low-level local IPC connection to the Broker's Consumer or Provider endpoint. */
 export class Connection {
@@ -312,6 +330,13 @@ export class Consumer extends Connection {
     await this.request({ op: 'context', session, context: context ?? null });
   }
 
+  async liveTranscriptEdit(
+    session: string,
+    edit: LiveTranscriptEdit,
+  ): Promise<void> {
+    await this.request({ op: 'live_transcript_edit', session, edit });
+  }
+
   async end(session: string): Promise<EndReply> {
     return this.request<EndReply>({ op: 'end', session });
   }
@@ -386,11 +411,13 @@ export class Consumer extends Connection {
 
 /** High-level DDP 0.1 Provider client (performs `hello` on `connect`). */
 export class Provider extends Connection {
+  readonly role: ProviderRole;
   private _protocolMinor = 0;
   private _features: readonly string[] = [];
 
-  protected constructor(options?: ConnectOptions) {
+  protected constructor(options?: ProviderConnectOptions) {
     super('provider', options);
+    this.role = options?.role ?? 'capture';
   }
 
   get protocolMinor(): number {
@@ -403,7 +430,7 @@ export class Provider extends Connection {
 
   static async connect(
     name: string,
-    options?: ConnectOptions,
+    options?: ProviderConnectOptions,
   ): Promise<Provider> {
     const provider = new Provider(options);
     try {
@@ -413,6 +440,9 @@ export class Provider extends Connection {
         minor: PROTOCOL_MINOR,
         name,
       };
+      if (options?.role !== undefined) {
+        req.role = options.role;
+      }
       if (options?.features && options.features.length > 0) {
         req.features = [...options.features];
       }
@@ -430,6 +460,13 @@ export class Provider extends Connection {
       provider.close();
       throw err;
     }
+  }
+
+  static async connectProcessor(
+    name: string,
+    options?: ConnectOptions,
+  ): Promise<Provider> {
+    return Provider.connect(name, { ...options, role: 'processor' });
   }
 
   hasFeature(feature: string): boolean {
@@ -494,8 +531,16 @@ export class Provider extends Connection {
     await this.request(req);
   }
 
-  async complete(session: string, transcript: Transcript): Promise<void> {
-    await this.request({ op: 'complete', session, transcript });
+  async complete(
+    session: string,
+    transcript: Transcript,
+    options?: { postProcess?: boolean },
+  ): Promise<void> {
+    const req: Record<string, unknown> = { op: 'complete', session, transcript };
+    if (typeof options?.postProcess === 'boolean') {
+      req.post_process = options.postProcess;
+    }
+    await this.request(req);
   }
 
   async cancel(
