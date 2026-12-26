@@ -86,8 +86,10 @@ func TestSec2_ABNF_OpenCode_ExtensionId_FeatureList(t *testing.T) {
 		"ok",
 		"visualization",
 		"live_transcript",
+		"live_transcript_edit",
 		"end_intent",
 		"context",
+		"comment",
 		"other_dictation_active",
 		"x_custom_09",
 		strings.Repeat("a", 64),
@@ -325,6 +327,83 @@ func TestSec2_ContextText_And_DictationContext(t *testing.T) {
 		}
 	}
 
+	// Structured DictationContext: editor + agentic + open-enum item kind + 32 vs 33 items +
+	// 65536 vs 65537 combined UTF-8 bytes + 4096 vs 4097 per-item text + control chars in title/summary/items.
+	if err := ValidateDictationContext(map[string]any{
+		"field_kind":    "comment",
+		"language":      "rust",
+		"location":      "Thread: dictation",
+		"title":         "DDP 0.1 Protocol Revision",
+		"summary":       "Adding typed context entries and post-processor chaining.",
+		"before_cursor": "Please clarify ",
+		"selected":      "",
+		"after_cursor":  nil,
+		"items": []any{
+			map[string]any{"kind": "surrounding_before", "label": "Lines 1-20", "language": "rust", "text": "fn main() {}\n"},
+			map[string]any{"kind": "conversation_turn", "role": "assistant", "text": "One capturing session."},
+			map[string]any{"kind": "quoted_excerpt", "role": "assistant", "label": "Quote", "text": "capturing session"},
+			map[string]any{"kind": "custom_open_kind", "text": "open-enum kind"},
+		},
+		"vocabulary": []any{"RFC-Draft", "DictationContext"},
+	}); err != nil {
+		t.Errorf("valid structured DictationContext rejected: %v", err)
+	}
+
+	items32 := make([]any, MaxContextItems)
+	for i := range items32 {
+		items32[i] = map[string]any{"kind": "reference", "text": "entry"}
+	}
+	if err := ValidateDictationContext(map[string]any{"items": items32}); err != nil {
+		t.Errorf("32 ContextItem entries rejected: %v", err)
+	}
+	items33 := append(append([]any(nil), items32...), map[string]any{"kind": "reference", "text": "overflow"})
+	if err := ValidateDictationContext(map[string]any{"items": items33}); err == nil {
+		t.Errorf("33 ContextItem entries accepted")
+	}
+
+	// Exact 65536 combined UTF-8 bytes across summary + before_cursor + 15 items * 4096.
+	chunk2048 := strings.Repeat("s", 2048)
+	chunk4096 := strings.Repeat("x", MaxContextTextBytes)
+	items15Full := make([]any, 15)
+	for i := range items15Full {
+		items15Full[i] = map[string]any{"kind": "reference", "text": chunk4096}
+	}
+	if err := ValidateDictationContext(map[string]any{
+		"summary":       chunk2048,
+		"before_cursor": chunk2048,
+		"items":         items15Full,
+	}); err != nil {
+		t.Errorf("exact 65536 combined UTF-8 bytes rejected: %v", err)
+	}
+	if err := ValidateDictationContext(map[string]any{
+		"summary":       chunk2048,
+		"before_cursor": chunk2048,
+		"after_cursor":  "!",
+		"items":         items15Full,
+	}); err == nil {
+		t.Errorf("65537 combined UTF-8 bytes accepted")
+	}
+	if err := ValidateDictationContext(map[string]any{
+		"items": []any{map[string]any{"kind": "reference", "text": strings.Repeat("x", MaxContextTextBytes+1)}},
+	}); err == nil {
+		t.Errorf("4097-byte item text accepted")
+	}
+	for _, badCtx := range []map[string]any{
+		{"title": "bad\ttitle"},
+		{"title": "bad\ntitle"},
+		{"title": ""},
+		{"summary": "bad\x00summary"},
+		{"summary": "bad\x1bsummary"},
+		{"items": []any{map[string]any{"kind": "reference", "label": "bad\nlabel", "text": "ok"}}},
+		{"items": []any{map[string]any{"kind": "reference", "text": "bad\x7ftext"}}},
+		{"items": []any{map[string]any{"kind": "UPPER", "text": "ok"}}},
+		{"language": "Rust"},
+	} {
+		if err := ValidateDictationContext(badCtx); err == nil {
+			t.Errorf("invalid DictationContext %v accepted", badCtx)
+		}
+	}
+
 	// Vocabulary bounds: 128 unique valid, 129 rejected, duplicates rejected.
 	vocab128 := make([]any, 128)
 	for i := range vocab128 {
@@ -391,14 +470,20 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 	if err := ValidateVisualizationFrame(decodeMustIJSON(t, `{"level":0.42,"bands":[0.18,0.35,0.54,0.41,0.22,0.10]}`)); err != nil {
 		t.Errorf("RFC visualization example invalid: %v", err)
 	}
-	// §5.4.2 LiveTranscript
+	// §5.4.2 LiveTranscript & LiveTranscriptEdit
 	for _, raw := range []string{
 		`{"revision":4,"stable":"We should ship the draft ","tentative":"tonight"}`,
-		`{"revision":5,"stable":"We should ship the RFC-Draft tonight.","tentative":""}`,
+		`{"revision":5,"stable":"We should ship the RFC-Draft tonight.","tentative":"","acked_edit_revision":1}`,
 	} {
 		if err := ValidateLiveTranscript(decodeMustIJSON(t, raw)); err != nil {
 			t.Errorf("RFC live_transcript example invalid: %v", err)
 		}
+	}
+	if err := ValidateLiveTranscriptEdit(decodeMustIJSON(t, `{"edit_revision":1,"base_revision":4,"text":"We should ship the RFC-Draft tonight"}`)); err != nil {
+		t.Errorf("RFC live_transcript_edit example invalid: %v", err)
+	}
+	if err := ValidateLiveTranscriptEdit(decodeMustIJSON(t, `{"edit_revision":0,"base_revision":0,"text":""}`)); err == nil {
+		t.Errorf("LiveTranscriptEdit with edit_revision=0 must be invalid")
 	}
 	// §5.4.3 SessionStatus and ProviderStatus
 	if err := ValidateSessionStatus(decodeMustIJSON(t, `{"phase":"processing","state":"retrying","stalled":false,"code":"offline","retry_after_ms":2000,"message":"Offline; retrying upload"}`)); err != nil {
@@ -411,7 +496,7 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 		t.Errorf("ProviderStatus with stalled=false must be rejected")
 	}
 	// §5.4.4 Transcript
-	if err := ValidateTranscript(decodeMustIJSON(t, `{"text":"Ship the draft.","submit":true}`)); err != nil {
+	if err := ValidateTranscript(decodeMustIJSON(t, `{"text":"Ship the draft.","submit":true,"acked_edit_revision":1}`)); err != nil {
 		t.Errorf("RFC Transcript example invalid: %v", err)
 	}
 	if err := ValidateTranscript(decodeMustIJSON(t, `{"text":"","submit":true}`)); err != nil {
@@ -423,17 +508,21 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 	if err := ValidateTranscript(decodeMustIJSON(t, `{"text":"","submit":false}`)); err == nil {
 		t.Errorf("empty Transcript with submit=false must be invalid")
 	}
-	// §5.4.5 DictationContext
-	if err := ValidateDictationContext(decodeMustIJSON(t, `{"field_kind":"prompt","location":"Thread: dictation","before_cursor":"Please update the RFC-Draft to ","selected":"","after_cursor":"","surrounding":"Assistant: Validated the draft and schemas.","vocabulary":["RFC-Draft","LiveTranscript","DictationContext"]}`)); err != nil {
+	// §5.4.5 Revised structured DictationContext example
+	if err := ValidateDictationContext(decodeMustIJSON(t, `{"field_kind":"comment","location":"Thread: dictation","title":"DDP 0.1 Protocol Revision","summary":"Adding typed context entries and post-processor chaining.","before_cursor":"Please clarify that ","selected":"","after_cursor":"","items":[{"kind":"conversation_turn","role":"assistant","text":"The Broker enforces at most one capturing session at a time."},{"kind":"quoted_excerpt","role":"assistant","label":"Quoted passage being commented on","text":"at most one capturing session at a time"}],"vocabulary":["RFC-Draft","LiveTranscript","DictationContext"]}`)); err != nil {
 		t.Errorf("RFC DictationContext example invalid: %v", err)
 	}
-	// §6.4 SessionSnapshot
-	snapFrame, err := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","features":["visualization","live_transcript","context"],"status":{"phase":"capturing","state":"ok","stalled":false},"latest_transcript":{"revision":2,"stable":"Hello ","tentative":"world"}}}`))
+	// §6.4 SessionSnapshot (including optional last_edit_revision)
+	snapFrame, err := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","features":["visualization","live_transcript","live_transcript_edit","context"],"status":{"phase":"capturing","state":"ok","stalled":false},"latest_transcript":{"revision":2,"stable":"Hello ","tentative":"world","acked_edit_revision":1},"last_edit_revision":1}}`))
 	if err != nil {
 		t.Fatalf("ParseFrame SessionSnapshot: %v", err)
 	}
 	if _, _, err := ValidateSessionSnapshot(snapFrame.OK); err != nil {
 		t.Errorf("RFC SessionSnapshot example invalid: %v", err)
+	}
+	badSnapFrame, _ := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","features":[],"status":{"phase":"capturing","state":"ok","stalled":false},"last_edit_revision":null}}`))
+	if _, _, err := ValidateSessionSnapshot(badSnapFrame.OK); err == nil {
+		t.Errorf("SessionSnapshot with last_edit_revision=null must be rejected")
 	}
 	// §7.3 target_updated
 	tuFrame, err := ParseFrame([]byte(`{"event":"target_updated","session":"s-42","captured":true,"target":{"id":"org.example.chat","name":"Example Chat"},"context":{"field_kind":"chat","location":"#engineering","before_cursor":"Looks good, "},"features":["visualization","live_transcript","context"]}`))
@@ -442,6 +531,26 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 	}
 	if err := ValidateTargetBinding(tuFrame.Obj); err != nil {
 		t.Errorf("RFC target_updated example invalid: %v", err)
+	}
+	// §7.5 process_session example & negative checks
+	psFrame, err := ParseFrame([]byte(`{"event":"process_session","session":"s-42","transcript":{"text":"um ship the rfc draft tonight","submit":false},"last_revision":3,"captured":true,"target":{"id":"org.example.editor","name":"Example Editor"},"context":{"field_kind":"prompt","title":"DDP 0.1"},"latest_edit":{"edit_revision":1,"base_revision":3,"text":"ship the RFC-Draft tonight"},"features":["live_transcript","live_transcript_edit","context"]}`))
+	if err != nil {
+		t.Fatalf("ParseFrame process_session: %v", err)
+	}
+	if err := ValidateProcessSession(psFrame.Obj); err != nil {
+		t.Errorf("RFC process_session example invalid: %v", err)
+	}
+	badPsFrame, _ := ParseFrame([]byte(`{"event":"process_session","session":"s-42","transcript":{"text":"raw"},"last_revision":0,"captured":true,"latest_edit":{"edit_revision":1,"base_revision":0,"text":"e"},"features":["live_transcript"]}`))
+	if err := ValidateProcessSession(badPsFrame.Obj); err == nil {
+		t.Errorf("process_session with latest_edit without live_transcript_edit feature must be invalid")
+	}
+	// §7.4 finished with refined uncaptured transcript
+	finFrame, err := ParseFrame([]byte(`{"event":"finished","session":"s-42","applied":false,"transcript":{"text":"Refined uncaptured."}}`))
+	if err != nil {
+		t.Fatalf("ParseFrame finished: %v", err)
+	}
+	if err := ValidateFinishedEvent(finFrame.Obj); err != nil {
+		t.Errorf("RFC finished(transcript) example invalid: %v", err)
 	}
 
 	// Negative TargetBinding checks from ddp-provider.schema.json conditional rules.

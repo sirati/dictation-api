@@ -67,6 +67,14 @@ func TestPeer_Provider_Handshake_And_ForwardCompat(t *testing.T) {
 	if !ok || ValidateNonEmptyIdentifier(name) != nil {
 		t.Fatalf("provider hello.name invalid: %v", hello.Obj["name"])
 	}
+	role := "capture"
+	if rawRole, exists := hello.Obj["role"]; exists {
+		r, ok := rawRole.(string)
+		if !ok || (r != "capture" && r != "processor") {
+			t.Fatalf("provider hello.role invalid: %v", rawRole)
+		}
+		role = r
+	}
 	var offeredFeats []string
 	if rawF, exists := hello.Obj["features"]; exists {
 		offeredFeats, err = extractStringList(rawF, "hello.features")
@@ -76,7 +84,7 @@ func TestPeer_Provider_Handshake_And_ForwardCompat(t *testing.T) {
 	}
 
 	// Reply with unknown forward-compat properties (§4.2 rule 1).
-	negotiated := filterCoreFeatures(offeredFeats)
+	negotiated := filterCoreFeatures(offeredFeats, role == "processor")
 	if err := peer.WriteJSON(map[string]any{
 		"id": hello.ID,
 		"ok": map[string]any{
@@ -235,7 +243,7 @@ func TestPeer_Consumer_Handshake_And_ForwardCompat(t *testing.T) {
 			t.Fatalf("consumer hello.features invalid: %v", rawF)
 		}
 	}
-	negotiated := filterCoreFeatures(offeredFeats)
+	negotiated := filterCoreFeatures(offeredFeats, false)
 
 	// Reply with unknown forward-compat properties (§4.2).
 	if err := peer.WriteJSON(map[string]any{
@@ -304,12 +312,21 @@ func setupScriptedEndpoint(t *testing.T) (string, string, string) {
 	return dir, consSock, provSock
 }
 
-func filterCoreFeatures(in []string) []string {
+func filterCoreFeatures(in []string, isProcessor bool) []string {
+	hasLT := HasFeature(in, "live_transcript")
 	out := []string{}
 	for _, f := range in {
 		switch f {
-		case "visualization", "live_transcript", "end_intent", "context":
+		case "visualization", "end_intent":
+			if !isProcessor {
+				out = append(out, f)
+			}
+		case "live_transcript", "context":
 			out = append(out, f)
+		case "live_transcript_edit":
+			if hasLT {
+				out = append(out, f)
+			}
 		}
 	}
 	return out

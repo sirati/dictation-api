@@ -27,6 +27,8 @@ const (
 	MaxVisualizationBands = 16      // 1..=16 bands
 	MaxVisualizationHz    = 30      // <= 30 Hz outbound per session
 	MaxContextTextBytes   = 4096    // UTF-8 octets per ContextText field
+	MaxContextItems       = 32      // ContextItem entries per DictationContext
+	MaxContextTotalBytes  = 65536   // Combined UTF-8 octets across context text fields
 	MaxContextVocabulary  = 128     // Unique NonEmptyIdentifier entries
 	MaxFeatureListItems   = 64      // Unique FeatureId entries
 	MaxIdentifierBytes    = 256     // NonEmptyIdentifier / DiagnosticMessage UTF-8 octets
@@ -734,6 +736,17 @@ func parsePositiveSafeInt(v any) (int64, error) {
 	}
 	if n < 1 || n > MaxPositiveSafeInt {
 		return 0, fmt.Errorf("integer %d outside PositiveSafeInt range", n)
+	}
+	return n, nil
+}
+
+func parseNonNegativeSafeInt(v any) (int64, error) {
+	n, err := parseExactInt64(v)
+	if err != nil {
+		return 0, err
+	}
+	if n < 0 || n > MaxPositiveSafeInt {
+		return 0, fmt.Errorf("integer %d outside NonNegativeSafeInt range", n)
 	}
 	return n, nil
 }

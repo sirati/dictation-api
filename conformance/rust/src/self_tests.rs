@@ -23,12 +23,14 @@ use crate::sut::{bridge_streams, AppInstanceProxy};
 use crate::tests::all_tests;
 use crate::validate::{
     is_context_text, is_diagnostic_message, is_extension_id, is_feature_id,
-    is_non_empty_identifier, is_normalized_unit, is_open_code, is_positive_safe_int, is_session_id,
-    is_uint32, parse_wire_frame, validate_application_info, validate_broker_frame_envelope,
-    validate_dictation_context, validate_endpoint_doc, validate_feature_list,
-    validate_ijson_object, validate_live_transcript, validate_provider_status,
-    validate_session_snapshot, validate_session_status, validate_target_binding,
-    validate_transcript, validate_visualization_frame, MAX_FRAME_BYTES,
+    is_non_empty_identifier, is_non_negative_safe_int, is_normalized_unit, is_open_code,
+    is_positive_safe_int, is_session_id, is_uint32, parse_wire_frame, validate_application_info,
+    validate_broker_frame_envelope, validate_dictation_context, validate_endpoint_doc,
+    validate_feature_list, validate_finished_event, validate_ijson_object,
+    validate_live_transcript, validate_live_transcript_edit, validate_process_session,
+    validate_provider_status, validate_session_snapshot, validate_session_status,
+    validate_target_binding, validate_transcript, validate_visualization_frame,
+    MAX_CONTEXT_ITEMS, MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_TOTAL_BYTES, MAX_FRAME_BYTES,
 };
 use crate::wire::{PeerRole, RawConn, ReadEvent};
 
@@ -182,6 +184,11 @@ pub fn check_primitives_abnf_and_utf8() -> Result<(), String> {
     assert!(!is_positive_safe_int(&json!(0)));
     assert!(!is_positive_safe_int(&json!(9_007_199_254_740_992u64)));
 
+    assert!(is_non_negative_safe_int(&json!(0)));
+    assert!(is_non_negative_safe_int(&json!(9_007_199_254_740_991u64)));
+    assert!(!is_non_negative_safe_int(&json!(-1)));
+    assert!(!is_non_negative_safe_int(&json!(9_007_199_254_740_992u64)));
+
     assert!(is_normalized_unit(&json!(0.0)));
     assert!(is_normalized_unit(&json!(1.0)));
     assert!(!is_normalized_unit(&json!(-0.001)));
@@ -224,7 +231,11 @@ pub fn check_primitives_abnf_and_utf8() -> Result<(), String> {
     assert!(!is_extension_id("1a.b@1"));
     assert!(!is_extension_id("a..b@1"));
     assert!(!is_extension_id("a.-b@1"));
-    assert!(is_feature_id("visualization") && is_feature_id("org.example.x@1"));
+    assert!(
+        is_feature_id("visualization")
+            && is_feature_id("live_transcript_edit")
+            && is_feature_id("org.example.x@1")
+    );
 
     // FeatureList max 64 & unique
     validate_feature_list(&json!((0..64).map(|i| format!("f_{i}")).collect::<Vec<_>>()))?;
@@ -309,8 +320,22 @@ pub fn check_payload_validators() -> Result<(), String> {
     if validate_visualization_frame(&json!({ "level": 0.5, "bands": vec![0.1; 17] })).is_ok() {
         return Err("accepted 17 bands".into());
     }
-    validate_live_transcript(&json!({ "revision": 1, "stable": "", "tentative": "hi" }))?;
-    validate_transcript(&json!({ "text": "", "submit": true }))?;
+    validate_live_transcript(&json!({ "revision": 1, "stable": "", "tentative": "hi", "acked_edit_revision": 0 }))?;
+    validate_live_transcript(&json!({ "revision": 2, "stable": "hi", "tentative": "", "acked_edit_revision": null }))?;
+    if validate_live_transcript(&json!({ "revision": 2, "stable": "hi", "tentative": "", "acked_edit_revision": -1 })).is_ok() {
+        return Err("LiveTranscript accepted negative acked_edit_revision".into());
+    }
+    validate_live_transcript_edit(&json!({ "edit_revision": 1, "base_revision": 0, "text": "edited" }))?;
+    if validate_live_transcript_edit(&json!({ "edit_revision": 0, "base_revision": 0, "text": "" })).is_ok() {
+        return Err("LiveTranscriptEdit accepted edit_revision=0".into());
+    }
+    if validate_live_transcript_edit(&json!({ "edit_revision": 1, "base_revision": -1, "text": "" })).is_ok() {
+        return Err("LiveTranscriptEdit accepted negative base_revision".into());
+    }
+    validate_transcript(&json!({ "text": "", "submit": true, "acked_edit_revision": 2 }))?;
+    if validate_transcript(&json!({ "text": "ok", "acked_edit_revision": -1 })).is_ok() {
+        return Err("Transcript accepted negative acked_edit_revision".into());
+    }
     if validate_transcript(&json!({ "text": "" })).is_ok() {
         return Err("accepted empty transcript without submit=true".into());
     }
@@ -326,13 +351,67 @@ pub fn check_payload_validators() -> Result<(), String> {
         return Err("SessionStatus accepted missing stalled".into());
     }
     validate_dictation_context(&json!({
-        "field_kind": "code",
-        "location": "main.rs",
+        "field_kind": "comment",
+        "language": "rust",
+        "location": "Thread: dictation",
+        "title": "DDP 0.1 Protocol Revision",
+        "summary": "Adding typed context entries and post-processor chaining.",
         "before_cursor": "fn main() {\n\t",
         "selected": "",
         "after_cursor": null,
+        "items": [
+            { "kind": "surrounding_before", "label": "Lines 1-10", "language": "rust", "text": "use std::io;\n" },
+            { "kind": "conversation_turn", "role": "assistant", "text": "One capturing session at a time." },
+            { "kind": "quoted_excerpt", "role": "assistant", "label": "Quoted", "text": "capturing session" },
+            { "kind": "custom_open_item", "text": "open enum item" }
+        ],
         "vocabulary": ["DDP", "IHDR"]
     }))?;
+    // Exact 32 items & exact 65536 combined UTF-8 bytes accepted
+    let items_32: Vec<Value> = (0..MAX_CONTEXT_ITEMS)
+        .map(|i| json!({ "kind": "reference", "text": format!("item {i}") }))
+        .collect();
+    validate_dictation_context(&json!({ "items": items_32 }))?;
+    let mut items_33 = items_32;
+    items_33.push(json!({ "kind": "reference", "text": "overflow" }));
+    if validate_dictation_context(&json!({ "items": items_33 })).is_ok() {
+        return Err("DictationContext accepted 33 items".into());
+    }
+    let chunk_4096 = "a".repeat(MAX_CONTEXT_TEXT_BYTES);
+    let items_15_full: Vec<Value> = (0..15)
+        .map(|_| json!({ "kind": "reference", "text": chunk_4096 }))
+        .collect();
+    assert_eq!(15 * MAX_CONTEXT_TEXT_BYTES + MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_TOTAL_BYTES);
+    validate_dictation_context(&json!({
+        "summary": "a".repeat(MAX_CONTEXT_TEXT_BYTES),
+        "items": items_15_full
+    }))?;
+    if validate_dictation_context(&json!({
+        "summary": "a".repeat(MAX_CONTEXT_TEXT_BYTES),
+        "before_cursor": "x",
+        "items": items_15_full
+    }))
+    .is_ok()
+    {
+        return Err("DictationContext accepted 65537 combined UTF-8 bytes".into());
+    }
+    if validate_dictation_context(&json!({
+        "items": [{ "kind": "reference", "text": "a".repeat(MAX_CONTEXT_TEXT_BYTES + 1) }]
+    }))
+    .is_ok()
+    {
+        return Err("DictationContext accepted 4097-byte item text".into());
+    }
+    for bad_ctx in [
+        json!({ "title": "bad\ttitle" }),
+        json!({ "summary": "bad\u{0000}summary" }),
+        json!({ "items": [{ "kind": "reference", "label": "bad\nlabel", "text": "ok" }] }),
+        json!({ "items": [{ "kind": "reference", "text": "bad\u{001B}text" }] }),
+    ] {
+        if validate_dictation_context(&bad_ctx).is_ok() {
+            return Err(format!("DictationContext accepted bad control chars: {bad_ctx}"));
+        }
+    }
     validate_endpoint_doc(&json!({
         "major": 0,
         "minor": 1,
@@ -369,14 +448,64 @@ pub fn check_payload_validators() -> Result<(), String> {
     validate_session_snapshot(&json!({
         "session": "s-1",
         "provider": "Test",
-        "features": ["live_transcript"],
+        "features": ["live_transcript", "live_transcript_edit"],
         "status": { "phase": "capturing", "state": "ok", "stalled": false },
-        "latest_transcript": null
+        "latest_transcript": null,
+        "last_edit_revision": 3
     }))?;
+    if validate_session_snapshot(&json!({
+        "session": "s-1",
+        "provider": "Test",
+        "features": [],
+        "status": { "phase": "capturing", "state": "ok", "stalled": false },
+        "last_edit_revision": null
+    }))
+    .is_ok()
+    {
+        return Err("SessionSnapshot accepted null last_edit_revision".into());
+    }
     validate_target_binding(&json!({
         "session": "s-1",
         "captured": false,
         "features": []
+    }))?;
+    validate_process_session(&json!({
+        "event": "process_session",
+        "session": "s-1",
+        "transcript": { "text": "raw text" },
+        "last_revision": 2,
+        "captured": true,
+        "target": { "id": "org.a", "name": "A" },
+        "context": { "field_kind": "comment", "title": "PR" },
+        "latest_edit": { "edit_revision": 1, "base_revision": 2, "text": "edited" },
+        "features": ["live_transcript", "live_transcript_edit", "context"]
+    }))?;
+    validate_process_session(&json!({
+        "event": "process_session",
+        "session": "s-1",
+        "transcript": { "text": "uncaptured" },
+        "last_revision": 0,
+        "captured": false,
+        "features": []
+    }))?;
+    if validate_process_session(&json!({
+        "event": "process_session",
+        "session": "s-1",
+        "transcript": { "text": "raw" },
+        "last_revision": 0,
+        "captured": true,
+        "latest_edit": { "edit_revision": 1, "base_revision": 0, "text": "edit" },
+        "features": ["live_transcript"]
+    }))
+    .is_ok()
+    {
+        return Err("process_session accepted latest_edit without live_transcript_edit feature".into());
+    }
+    validate_finished_event(&json!({
+        "event": "finished",
+        "session": "s-1",
+        "applied": false,
+        "transcript": { "text": "refined uncaptured" }
     }))?;
     if validate_target_binding(&json!({
         "session": "s-1",
@@ -545,17 +674,36 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Valid Consumer frames
     let valid_consumer = [
-        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "org.ex.x@1"] }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "live_transcript", "live_transcript_edit", "org.ex.x@1"] }),
         json!({ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["context"] } }),
-        json!({ "id": 2, "op": "start", "context": { "field_kind": "chat", "selected": "", "vocabulary": ["Foo"] } }),
-        json!({ "id": 2, "ok": { "session": "s-1", "provider": "ASR", "features": ["context"], "status": { "phase": "capturing", "state": "ok", "stalled": false }, "latest_transcript": null } }),
+        json!({
+            "id": 2, "op": "start",
+            "context": {
+                "field_kind": "comment",
+                "language": "rust",
+                "location": "Thread: dictation",
+                "title": "DDP 0.1",
+                "summary": "Reviewing changes.",
+                "before_cursor": "Please clarify ",
+                "selected": "",
+                "after_cursor": "",
+                "items": [
+                    { "kind": "conversation_turn", "role": "assistant", "text": "One session." },
+                    { "kind": "quoted_excerpt", "label": "Quote", "text": "session" }
+                ],
+                "vocabulary": ["Foo"]
+            }
+        }),
+        json!({ "id": 2, "ok": { "session": "s-1", "provider": "ASR", "features": ["live_transcript", "live_transcript_edit", "context"], "status": { "phase": "capturing", "state": "ok", "stalled": false }, "latest_transcript": { "revision": 1, "stable": "hi", "tentative": "", "acked_edit_revision": 1 }, "last_edit_revision": 1 } }),
         json!({ "id": 3, "op": "query_active" }),
         json!({ "id": 3, "ok": { "active": true } }),
-        json!({ "id": 4, "op": "end", "session": "s-1" }),
-        json!({ "id": 4, "ok": { "accepted": false, "code": "user_continuing", "message": "PTT" } }),
-        json!({ "id": 5, "error": { "code": "not_focused", "message": "Unfocused." } }),
+        json!({ "id": 4, "op": "live_transcript_edit", "session": "s-1", "edit": { "edit_revision": 1, "base_revision": 0, "text": "edited" } }),
+        json!({ "id": 5, "op": "end", "session": "s-1" }),
+        json!({ "id": 5, "ok": { "accepted": false, "code": "user_continuing", "message": "PTT" } }),
+        json!({ "id": 6, "error": { "code": "not_focused", "message": "Unfocused." } }),
         json!({ "event": "offer", "session": "s-1", "provider": "ASR", "features": [] }),
-        json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "", "submit": true } }),
+        json!({ "event": "live_transcript", "session": "s-1", "transcript": { "revision": 2, "stable": "edited", "tentative": "", "acked_edit_revision": 1 } }),
+        json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "", "submit": true, "acked_edit_revision": 1 } }),
         json!({ "event": "active_cleared" }),
         json!({ "event": "ended", "session": "s-1", "code": "transferred" }),
         json!({ "event": "disconnected", "code": "broker_shutdown" }),
@@ -567,12 +715,18 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
     }
 
     // Invalid Consumer frames
+    let too_many_items: Vec<Value> = (0..33)
+        .map(|i| json!({ "kind": "reference", "text": format!("i{i}") }))
+        .collect();
     let invalid_consumer = [
         json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "application": { "id": "a", "name": "A" } }),
         json!({ "id": 1, "op": "hello", "major": 2, "minor": 0, "application": { "id": "a", "name": "A" } }),
         json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "a", "name": "A" }, "features": null }),
         json!({ "id": 1, "op": "query_active", "ok": {} }),
+        json!({ "id": 2, "op": "context", "session": "s-1", "context": { "items": too_many_items } }),
+        json!({ "id": 3, "op": "live_transcript_edit", "session": "s-1", "edit": { "edit_revision": 0, "base_revision": 0, "text": "" } }),
         json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "" } }),
+        json!({ "event": "live_transcript", "session": "s-1", "transcript": { "revision": 1, "stable": "", "tentative": "", "acked_edit_revision": -1 } }),
         json!({ "event": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok" } }),
     ];
     for (i, frame) in invalid_consumer.iter().enumerate() {
@@ -581,19 +735,69 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         }
     }
 
+    // Validate SessionSnapshot $def directly (ConsumerReply anyOf includes open EmptyOk)
+    schemas
+        .validate(
+            "ddp-consumer.schema.json",
+            "/$defs/SessionSnapshot",
+            &json!({
+                "session": "s-1", "provider": "ASR", "features": ["live_transcript", "live_transcript_edit"],
+                "status": { "phase": "capturing", "state": "ok", "stalled": false },
+                "latest_transcript": null, "last_edit_revision": 2
+            }),
+        )
+        .map_err(|e| format!("valid SessionSnapshot failed schema: {e}"))?;
+    if schemas
+        .validate(
+            "ddp-consumer.schema.json",
+            "/$defs/SessionSnapshot",
+            &json!({
+                "session": "s-1", "provider": "ASR", "features": [],
+                "status": { "phase": "capturing", "state": "ok", "stalled": false },
+                "last_edit_revision": null
+            }),
+        )
+        .is_ok()
+    {
+        return Err("SessionSnapshot schema accepted last_edit_revision: null".into());
+    }
+
     // Valid Provider frames
     let valid_provider = [
-        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "features": ["visualization", "live_transcript", "end_intent", "context"] }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "role": "capture", "features": ["visualization", "live_transcript", "live_transcript_edit", "end_intent", "context"] }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "LLM Cleanup", "role": "processor", "features": ["live_transcript", "live_transcript_edit", "context"] }),
         json!({ "id": 2, "op": "begin" }),
         json!({ "id": 2, "ok": { "session": "s-1" } }),
         json!({ "id": 3, "op": "status", "session": "s-1", "status": { "phase": "processing", "state": "retrying", "code": "offline", "retry_after_ms": 2000 } }),
         json!({ "id": 4, "op": "heartbeat", "session": "s-1" }),
         json!({ "id": 5, "op": "resolve_end", "session": "s-1", "request_id": 1, "accepted": true }),
+        json!({ "id": 6, "op": "complete", "session": "s-1", "transcript": { "text": "done", "acked_edit_revision": 1 }, "post_process": false }),
         json!({ "event": "start_session", "session": "s-1", "captured": false, "features": [] }),
+        json!({
+            "event": "process_session",
+            "session": "s-1",
+            "transcript": { "text": "um ship draft", "submit": false },
+            "last_revision": 3,
+            "captured": true,
+            "target": { "id": "org.a", "name": "A" },
+            "context": { "field_kind": "comment", "title": "DDP 0.1" },
+            "latest_edit": { "edit_revision": 1, "base_revision": 3, "text": "ship draft" },
+            "features": ["live_transcript", "live_transcript_edit", "context"]
+        }),
+        json!({
+            "event": "process_session",
+            "session": "s-1",
+            "transcript": { "text": "uncaptured" },
+            "last_revision": 0,
+            "captured": false,
+            "features": []
+        }),
         json!({ "event": "target_updated", "session": "s-1", "captured": true, "target": { "id": "a", "name": "A" }, "context": { "field_kind": "code" }, "features": ["context"] }),
         json!({ "event": "context", "session": "s-1", "context": null }),
+        json!({ "event": "live_transcript_edit", "session": "s-1", "edit": { "edit_revision": 1, "base_revision": 0, "text": "edited" } }),
         json!({ "event": "end_requested", "session": "s-1", "request_id": 1 }),
         json!({ "event": "finished", "session": "s-1", "applied": true }),
+        json!({ "event": "finished", "session": "s-1", "applied": false, "transcript": { "text": "refined" } }),
     ];
     for (i, frame) in valid_provider.iter().enumerate() {
         schemas
@@ -607,12 +811,27 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "name": "Local ASR" }),
         // Explicit features: null forbidden
         json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "features": null }),
+        // Invalid role values
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "role": null }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "role": "unknown" }),
+        // Explicit post_process: null forbidden
+        json!({ "id": 2, "op": "complete", "session": "s-1", "transcript": { "text": "x" }, "post_process": null }),
         // ProviderStatus forbids `stalled`
         json!({ "id": 3, "op": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok", "stalled": false } }),
         // captured=false forbids non-empty features
         json!({ "event": "target_updated", "session": "s-1", "captured": false, "features": ["context"] }),
         // non-null context without "context" feature
         json!({ "event": "target_updated", "session": "s-1", "captured": true, "context": { "field_kind": "code" }, "features": [] }),
+        // process_session non-null latest_edit without "live_transcript_edit" feature
+        json!({
+            "event": "process_session",
+            "session": "s-1",
+            "transcript": { "text": "raw" },
+            "last_revision": 0,
+            "captured": true,
+            "latest_edit": { "edit_revision": 1, "base_revision": 0, "text": "e" },
+            "features": ["live_transcript"]
+        }),
     ];
     for (i, frame) in invalid_provider.iter().enumerate() {
         if schemas.validate_provider_frame(frame).is_ok() {

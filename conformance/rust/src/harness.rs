@@ -14,6 +14,14 @@ use crate::wire::{PeerRole, RawConn};
 
 pub const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
 
+pub const CORE_FEATURES: &[&str] = &[
+    "visualization",
+    "live_transcript",
+    "live_transcript_edit",
+    "end_intent",
+    "context",
+];
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TestRequirements {
     pub consumer_sock: bool,
@@ -359,16 +367,28 @@ pub fn provider_hello(
     name: &str,
     features: &[&str],
 ) -> Result<Vec<String>, String> {
-    let (ok, _) = conn.call_ok(
-        json!({
-            "op": "hello",
-            "major": 0,
-            "minor": 1,
-            "name": name,
-            "features": features,
-        }),
-        SHORT_TIMEOUT,
-    )?;
+    provider_hello_with_role(conn, name, None, features)
+}
+
+pub fn provider_hello_with_role(
+    conn: &mut RawConn,
+    name: &str,
+    role: Option<&str>,
+    features: &[&str],
+) -> Result<Vec<String>, String> {
+    let mut cmd = json!({
+        "op": "hello",
+        "major": 0,
+        "minor": 1,
+        "name": name,
+        "features": features,
+    });
+    if let Some(r) = role {
+        cmd.as_object_mut()
+            .unwrap()
+            .insert("role".into(), Value::from(r));
+    }
+    let (ok, _) = conn.call_ok(cmd, SHORT_TIMEOUT)?;
     if ok.get("major").and_then(Value::as_u64) != Some(0) {
         return Err(format!("HelloReply major != 0: {ok}"));
     }

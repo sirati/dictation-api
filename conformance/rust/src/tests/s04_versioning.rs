@@ -6,8 +6,8 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::harness::{
-    consumer_hello, has_feature, provider_hello, start_captured_session, TestCase, TestEnv,
-    TestOutcome, TestRequirements, SHORT_TIMEOUT,
+    consumer_hello, has_feature, provider_hello, provider_hello_with_role, start_captured_session,
+    TestCase, TestEnv, TestOutcome, TestRequirements, SHORT_TIMEOUT,
 };
 use crate::validate::is_absent_or_null;
 use crate::{check, try_fail, try_outcome};
@@ -101,6 +101,14 @@ pub fn tests() -> Vec<TestCase> {
             rfc_ref: "RFC §4.3 & §5.4.6: Sender commands require feature in sender hello; end requires intersection; context withheld if Provider lacks it.",
             req: TestRequirements::both_focus(),
             run: test_unnegotiated_commands_and_asymmetric_context,
+        },
+        TestCase {
+            id: "s04_live_transcript_edit_requires_live_transcript",
+            section: "§4.3",
+            title: "Never negotiate live_transcript_edit without live_transcript on Consumer, Capture Provider, or Processor",
+            rfc_ref: "RFC §4.3: Brokers MUST NOT negotiate live_transcript_edit unless live_transcript is also negotiated on that connection.",
+            req: TestRequirements::both(),
+            run: test_live_transcript_edit_dependency,
         },
     ]
 }
@@ -349,7 +357,11 @@ fn test_ignore_unknown_properties(env: &mut TestEnv) -> TestOutcome {
 
     let mut start_cmd = json!({ "op": "start", "x_future_start": 42 });
     if c_has_ctx {
-        start_cmd["context"] = json!({ "field_kind": "plain_text", "x_future_ctx": "ok" });
+        start_cmd["context"] = json!({
+            "field_kind": "plain_text",
+            "items": [{ "kind": "reference", "text": "ref", "x_future_item": 1 }],
+            "x_future_ctx": "ok"
+        });
     }
     let start_id = try_fail!(c.send_cmd(start_cmd));
     let (ev, _) = try_fail!(p.expect_event("start_session", SHORT_TIMEOUT));
@@ -417,7 +429,13 @@ fn test_open_enumerations(env: &mut TestEnv) -> TestOutcome {
     try_outcome!(env.focus_app(&app));
 
     let ctx = if has_feature(&cf, "context") {
-        Some(json!({ "field_kind": "custom_spreadsheet_cell" }))
+        Some(json!({
+            "field_kind": "custom_spreadsheet_cell",
+            "language": "custom_dsl_lang",
+            "items": [
+                { "kind": "custom_diff_hunk", "language": "custom_patch", "text": "+line" }
+            ]
+        }))
     } else {
         None
     };
@@ -425,8 +443,14 @@ fn test_open_enumerations(env: &mut TestEnv) -> TestOutcome {
     if has_feature(&cf, "context") && has_feature(&pf, "context") {
         check!(
             start_ev.pointer("/context/field_kind").and_then(Value::as_str)
-                == Some("custom_spreadsheet_cell"),
-            "custom field_kind not relayed: {start_ev}"
+                == Some("custom_spreadsheet_cell")
+                && start_ev.pointer("/context/language").and_then(Value::as_str)
+                    == Some("custom_dsl_lang")
+                && start_ev
+                    .pointer("/context/items/0/kind")
+                    .and_then(Value::as_str)
+                    == Some("custom_diff_hunk"),
+            "custom open-enum DictationContext fields not relayed: {start_ev}"
         );
     }
 
@@ -691,5 +715,47 @@ fn test_unnegotiated_commands_and_asymmetric_context(env: &mut TestEnv) -> TestO
         SHORT_TIMEOUT,
     ));
     try_fail!(c2.call_ok(json!({ "op": "cancel", "session": sid2 }), SHORT_TIMEOUT));
+    TestOutcome::Pass
+}
+
+fn test_live_transcript_edit_dependency(env: &mut TestEnv) -> TestOutcome {
+    // 1) Consumer advertising live_transcript_edit without live_transcript
+    let mut c = try_fail!(env.connect_consumer());
+    let cf = try_fail!(consumer_hello(
+        &mut c,
+        "org.test.ltedep",
+        "LTEDep",
+        &["live_transcript_edit", "context"]
+    ));
+    check!(
+        !has_feature(&cf, "live_transcript_edit"),
+        "Consumer negotiated live_transcript_edit without live_transcript: {cf:?}"
+    );
+
+    // 2) Capture Provider advertising live_transcript_edit without live_transcript
+    let mut p_cap = try_fail!(env.connect_provider());
+    let pf_cap = try_fail!(provider_hello_with_role(
+        &mut p_cap,
+        "LTEDep Capture",
+        Some("capture"),
+        &["live_transcript_edit", "visualization"]
+    ));
+    check!(
+        !has_feature(&pf_cap, "live_transcript_edit"),
+        "Capture Provider negotiated live_transcript_edit without live_transcript: {pf_cap:?}"
+    );
+
+    // 3) Processor Provider advertising live_transcript_edit without live_transcript
+    let mut p_proc = try_fail!(env.connect_provider());
+    let pf_proc = try_fail!(provider_hello_with_role(
+        &mut p_proc,
+        "LTEDep Processor",
+        Some("processor"),
+        &["live_transcript_edit", "context"]
+    ));
+    check!(
+        !has_feature(&pf_proc, "live_transcript_edit"),
+        "Processor Provider negotiated live_transcript_edit without live_transcript: {pf_proc:?}"
+    );
     TestOutcome::Pass
 }

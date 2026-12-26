@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::harness::{
-    consumer_hello, has_feature, provider_hello, start_captured_session, TestCase, TestEnv,
-    TestOutcome, TestRequirements, SHORT_TIMEOUT,
+    consumer_hello, has_feature, provider_hello, provider_hello_with_role, start_captured_session,
+    TestCase, TestEnv, TestOutcome, TestRequirements, SHORT_TIMEOUT,
 };
 use crate::validate::{
-    is_absent_or_null, validate_session_snapshot, validate_session_status, validate_target_binding,
+    is_absent_or_null, validate_live_transcript_edit, validate_process_session,
+    validate_session_snapshot, validate_session_status, validate_target_binding, MAX_CONTEXT_ITEMS,
+    MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_TOTAL_BYTES,
 };
 use crate::wire::ReadEvent;
 use crate::{check, try_fail, try_outcome};
@@ -118,10 +120,42 @@ pub fn tests() -> Vec<TestCase> {
         TestCase {
             id: "s05_dictation_context_bounds_controls_and_replacement",
             section: "§5.4.5",
-            title: "Validate DictationContext UTF-8 octet limits (4096), allowed/forbidden controls, vocabulary (<=128 unique), empty vs null, and replacement",
-            rfc_ref: "RFC §5.4.5: ContextText <= 4096 UTF-8 octets allowing HT/LF/CR and forbidding NUL/ESC/DEL; vocabulary <= 128 unique.",
+            title: "Validate structured DictationContext (editor & agentic items, 32 items, 65536 total bytes, 4096 item text, control chars, replacement)",
+            rfc_ref: "RFC §5.4.5 & §8.3: Structured DictationContext fields, <= 32 items, <= 4096 UTF-8 octets/text, <= 65536 combined bytes, <= 128 unique vocabulary.",
             req: TestRequirements::both_focus(),
             run: test_dictation_context_bounds_and_replacement,
+        },
+        TestCase {
+            id: "s05_dictation_context_asymmetric_storage_for_processor",
+            section: "§5.4.6",
+            title: "Store Consumer context when Capture Provider lacks context and deliver it to downstream Processor",
+            rfc_ref: "RFC §5.1, §5.4.6 & §7.5: Broker stores latest_context whenever Consumer negotiated context and delivers it on process_session.",
+            req: TestRequirements::both_focus(),
+            run: test_dictation_context_asymmetric_processor,
+        },
+        TestCase {
+            id: "s05_live_transcript_edit_flow_and_validation",
+            section: "§5.4.2",
+            title: "Validate live_transcript_edit feature guard, revision/base_revision monotonicity, phase guards, relay, and acked_edit_revision",
+            rfc_ref: "RFC §5.4.2, §5.4.4, §5.4.6 & §6.4: live_transcript_edit validation, relay, and acked_edit_revision bounds on LiveTranscript and Transcript.",
+            req: TestRequirements::both_focus(),
+            run: test_live_transcript_edit_flow_and_validation,
+        },
+        TestCase {
+            id: "s05_live_transcript_edit_does_not_reset_stall_timer",
+            section: "§6.4",
+            title: "Consumer live_transcript_edit MUST NOT reset Provider STALL_TIMEOUT (1 s)",
+            rfc_ref: "RFC §5.4.3 & §6.4: live_transcript_edit does not reset Provider liveness timers.",
+            req: TestRequirements::both_focus().with_timeout(),
+            run: test_live_transcript_edit_no_timer_reset,
+        },
+        TestCase {
+            id: "s05_live_transcript_edit_claim_and_asymmetric_processor",
+            section: "§6.3",
+            title: "On claim drop queued live_transcript_edit & expose last_edit_revision; store Capturing edits for downstream Processor",
+            rfc_ref: "RFC §3.5, §5.4.6, §6.3, §6.4 & §7.5: Claim drops queued edit, exposes last_edit_revision, clears latest_live_edit; asymmetric storage delivers latest_edit to Processor.",
+            req: TestRequirements::both_focus(),
+            run: test_live_transcript_edit_claim_and_asymmetric_processor,
         },
     ]
 }
@@ -1258,41 +1292,220 @@ fn test_dictation_context_bounds_and_replacement(env: &mut TestEnv) -> TestOutco
     }
     try_outcome!(env.focus_app(&app));
 
-    // Exact 4096 UTF-8 octets via 1024 4-byte emoji + HT/LF/CR + 128 unique vocab + explicit "" vs null
+    // 1) Rich editor context: language + title + surrounding_before/surrounding_after + 4096-byte emoji + 128 vocab
     let emoji_4096 = "\u{1F980}".repeat(1024);
-    check!(emoji_4096.len() == 4096, "emoji 4096");
+    check!(emoji_4096.len() == MAX_CONTEXT_TEXT_BYTES, "emoji 4096");
     let vocab_128: Vec<String> = (0..128).map(|i| format!("Term{i}")).collect();
-    let rich_ctx = json!({
-        "field_kind": "prompt",
-        "location": "Thread: conformance",
-        "before_cursor": "line1\tcol2\r\nline2",
+    let editor_ctx = json!({
+        "field_kind": "code",
+        "language": "rust",
+        "location": "src/broker.rs",
+        "title": "broker.rs",
+        "summary": "Implementing structured context validation.",
+        "before_cursor": "fn validate() {\t// tab\r\n    ",
         "selected": "",
         "after_cursor": null,
-        "surrounding": emoji_4096,
+        "items": [
+            {
+                "kind": "surrounding_before",
+                "label": "Lines 10-40",
+                "language": "rust",
+                "text": emoji_4096
+            },
+            {
+                "kind": "surrounding_after",
+                "label": "Lines 42-60",
+                "language": "rust",
+                "text": "    Ok(())\n}\n"
+            }
+        ],
         "vocabulary": vocab_128
     });
 
-    let (sid, _, start_ev) = try_fail!(start_captured_session(&mut c, &mut p, Some(rich_ctx)));
+    let (sid, _, start_ev) = try_fail!(start_captured_session(&mut c, &mut p, Some(editor_ctx)));
     check!(
-        start_ev.pointer("/context/selected").and_then(Value::as_str) == Some("")
+        start_ev.pointer("/context/field_kind").and_then(Value::as_str) == Some("code")
+            && start_ev.pointer("/context/language").and_then(Value::as_str) == Some("rust")
+            && start_ev.pointer("/context/title").and_then(Value::as_str) == Some("broker.rs")
+            && start_ev.pointer("/context/selected").and_then(Value::as_str) == Some("")
             && is_absent_or_null(&start_ev["context"], "after_cursor")
             && start_ev.pointer("/context/before_cursor").and_then(Value::as_str)
-                == Some("line1\tcol2\r\nline2"),
-        "rich DictationContext not preserved faithfully: {start_ev}"
+                == Some("fn validate() {\t// tab\r\n    ")
+            && start_ev.pointer("/context/items/0/kind").and_then(Value::as_str)
+                == Some("surrounding_before")
+            && start_ev.pointer("/context/items/1/kind").and_then(Value::as_str)
+                == Some("surrounding_after"),
+        "rich editor DictationContext not preserved faithfully: {start_ev}"
     );
 
-    // Invalid ContextText & vocabulary bounds -> invalid_argument
-    let emoji_4100 = "\u{1F980}".repeat(1025); // 1025 chars, 4100 UTF-8 octets!
-    let ascii_4097 = "x".repeat(4097);
+    // 2) Rich T3 agentic coding context (field_kind: "comment", title, summary, conversation_turn,
+    // quoted_excerpt, and open-enum unknown ContextItem.kind)
+    let agentic_ctx = json!({
+        "field_kind": "comment",
+        "location": "Thread: dictation",
+        "title": "DDP 0.1 Protocol Revision",
+        "summary": "Adding typed context entries and post-processor chaining.",
+        "before_cursor": "Please clarify that ",
+        "selected": "",
+        "after_cursor": "",
+        "items": [
+            {
+                "kind": "conversation_turn",
+                "role": "assistant",
+                "text": "The Broker enforces at most one capturing session at a time."
+            },
+            {
+                "kind": "quoted_excerpt",
+                "role": "assistant",
+                "label": "Quoted passage being commented on",
+                "text": "at most one capturing session at a time"
+            },
+            {
+                "kind": "custom_tool_trace",
+                "label": "Unknown open-enum kind",
+                "text": "cargo test ok"
+            }
+        ],
+        "vocabulary": ["RFC-Draft", "LiveTranscript", "DictationContext"]
+    });
+    try_fail!(c.call_ok(
+        json!({ "op": "context", "session": sid, "context": agentic_ctx }),
+        SHORT_TIMEOUT,
+    ));
+    let (ce_agentic, _) = try_fail!(p.expect_event("context", SHORT_TIMEOUT));
+    check!(
+        ce_agentic.pointer("/context/field_kind").and_then(Value::as_str) == Some("comment")
+            && ce_agentic.pointer("/context/title").and_then(Value::as_str)
+                == Some("DDP 0.1 Protocol Revision")
+            && ce_agentic.pointer("/context/summary").and_then(Value::as_str)
+                == Some("Adding typed context entries and post-processor chaining.")
+            && ce_agentic.pointer("/context/items/0/kind").and_then(Value::as_str)
+                == Some("conversation_turn")
+            && ce_agentic.pointer("/context/items/1/kind").and_then(Value::as_str)
+                == Some("quoted_excerpt")
+            && ce_agentic.pointer("/context/items/2/kind").and_then(Value::as_str)
+                == Some("custom_tool_trace"),
+        "agentic DictationContext with open-enum item kind not relayed cleanly: {ce_agentic}"
+    );
+
+    // 3) Boundary acceptance: exact 32 items accepted; exact 65536 combined UTF-8 bytes accepted
+    let items_32: Vec<Value> = (0..MAX_CONTEXT_ITEMS)
+        .map(|i| json!({ "kind": "reference", "text": format!("entry {i}") }))
+        .collect();
+    try_fail!(c.call_ok(
+        json!({ "op": "context", "session": sid, "context": { "items": items_32 } }),
+        SHORT_TIMEOUT,
+    ));
+    let (ce_32, _) = try_fail!(p.expect_event("context", SHORT_TIMEOUT));
+    check!(
+        ce_32
+            .pointer("/context/items")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            == Some(MAX_CONTEXT_ITEMS),
+        "expected 32 items relayed: {ce_32}"
+    );
+
+    // Exact 65536 combined UTF-8 bytes across top-level + items[].text:
+    // summary (2048) + before_cursor (2048) + 15 items * 4096 = 65536
+    let chunk_2048 = "s".repeat(2048);
+    let chunk_4096 = "x".repeat(MAX_CONTEXT_TEXT_BYTES);
+    let items_15_full: Vec<Value> = (0..15)
+        .map(|_| json!({ "kind": "reference", "text": chunk_4096 }))
+        .collect();
+    check!(
+        2048 + 2048 + 15 * MAX_CONTEXT_TEXT_BYTES == MAX_CONTEXT_TOTAL_BYTES,
+        "total bytes math"
+    );
+    try_fail!(c.call_ok(
+        json!({
+            "op": "context",
+            "session": sid,
+            "context": {
+                "summary": chunk_2048,
+                "before_cursor": chunk_2048,
+                "items": items_15_full
+            }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.expect_event("context", SHORT_TIMEOUT));
+
+    // 4) Boundary & control-char rejections -> invalid_argument
+    let mut items_33 = items_32;
+    items_33.push(json!({ "kind": "reference", "text": "overflow" }));
+    let emoji_4100 = "\u{1F980}".repeat(1025); // 1025 chars, 4100 UTF-8 octets
+    let ascii_4097 = "x".repeat(MAX_CONTEXT_TEXT_BYTES + 1);
     let vocab_129: Vec<String> = (0..129).map(|i| format!("V{i}")).collect();
     let bad_ctxs = [
-        ("emoji_4100B", json!({ "before_cursor": emoji_4100 })),
-        ("ascii_4097B", json!({ "surrounding": ascii_4097 })),
-        ("nul_ctrl", json!({ "before_cursor": "a\u{0000}b" })),
-        ("vt_ctrl", json!({ "selected": "a\u{000B}b" })),
-        ("ff_ctrl", json!({ "after_cursor": "a\u{000C}b" })),
-        ("esc_ctrl", json!({ "surrounding": "a\u{001B}[31m" })),
-        ("del_ctrl", json!({ "before_cursor": "a\u{007F}b" })),
+        ("items_33", json!({ "items": items_33 })),
+        (
+            "total_65537B",
+            json!({
+                "summary": chunk_2048,
+                "before_cursor": chunk_2048,
+                "after_cursor": "!",
+                "items": items_15_full
+            }),
+        ),
+        (
+            "item_text_4097B",
+            json!({ "items": [{ "kind": "reference", "text": ascii_4097 }] }),
+        ),
+        (
+            "item_text_emoji_4100B",
+            json!({ "items": [{ "kind": "reference", "text": emoji_4100 }] }),
+        ),
+        ("before_cursor_emoji_4100B", json!({ "before_cursor": emoji_4100 })),
+        ("summary_4097B", json!({ "summary": ascii_4097 })),
+        ("title_tab_ctrl", json!({ "title": "bad\ttitle" })),
+        ("title_nl_ctrl", json!({ "title": "bad\ntitle" })),
+        ("title_nul_ctrl", json!({ "title": "bad\u{0000}title" })),
+        ("title_del_ctrl", json!({ "title": "bad\u{007F}title" })),
+        ("title_empty", json!({ "title": "" })),
+        ("summary_nul_ctrl", json!({ "summary": "a\u{0000}b" })),
+        ("summary_esc_ctrl", json!({ "summary": "a\u{001B}[31m" })),
+        ("summary_del_ctrl", json!({ "summary": "a\u{007F}b" })),
+        ("before_nul_ctrl", json!({ "before_cursor": "a\u{0000}b" })),
+        ("selected_vt_ctrl", json!({ "selected": "a\u{000B}b" })),
+        ("after_ff_ctrl", json!({ "after_cursor": "a\u{000C}b" })),
+        (
+            "item_text_nul_ctrl",
+            json!({ "items": [{ "kind": "reference", "text": "a\u{0000}b" }] }),
+        ),
+        (
+            "item_text_esc_ctrl",
+            json!({ "items": [{ "kind": "reference", "text": "a\u{001B}[31m" }] }),
+        ),
+        (
+            "item_text_del_ctrl",
+            json!({ "items": [{ "kind": "reference", "text": "a\u{007F}b" }] }),
+        ),
+        (
+            "item_label_tab_ctrl",
+            json!({ "items": [{ "kind": "reference", "label": "a\tb", "text": "ok" }] }),
+        ),
+        (
+            "item_label_nl_ctrl",
+            json!({ "items": [{ "kind": "reference", "label": "a\nb", "text": "ok" }] }),
+        ),
+        (
+            "item_label_empty",
+            json!({ "items": [{ "kind": "reference", "label": "", "text": "ok" }] }),
+        ),
+        (
+            "item_role_ctrl",
+            json!({ "items": [{ "kind": "conversation_turn", "role": "user\n", "text": "ok" }] }),
+        ),
+        (
+            "item_bad_kind",
+            json!({ "items": [{ "kind": "UPPER", "text": "ok" }] }),
+        ),
+        (
+            "item_bad_lang",
+            json!({ "items": [{ "kind": "reference", "language": "Rust", "text": "ok" }] }),
+        ),
+        ("bad_language", json!({ "language": "Rust" })),
         ("empty_loc", json!({ "location": "" })),
         ("tab_loc", json!({ "location": "a\tb" })),
         ("vocab_129", json!({ "vocabulary": vocab_129 })),
@@ -1301,14 +1514,16 @@ fn test_dictation_context_bounds_and_replacement(env: &mut TestEnv) -> TestOutco
         ("bad_field_kind", json!({ "field_kind": "UPPER" })),
     ];
     for (label, ctx) in bad_ctxs {
-        try_fail!(c.call_err(
-            json!({ "op": "context", "session": sid, "context": ctx }),
-            "invalid_argument",
-            SHORT_TIMEOUT,
-        ).map_err(|e| format!("invalid DictationContext ({label}) not rejected: {e}")));
+        try_fail!(c
+            .call_err(
+                json!({ "op": "context", "session": sid, "context": ctx }),
+                "invalid_argument",
+                SHORT_TIMEOUT,
+            )
+            .map_err(|e| format!("invalid DictationContext ({label}) not rejected: {e}")));
     }
 
-    // Mid-session replacement -> Provider receives `context` event
+    // 5) Mid-session atomic replacement -> clears prior fields
     try_fail!(c.call_ok(
         json!({ "op": "context", "session": sid, "context": { "field_kind": "code" } }),
         SHORT_TIMEOUT,
@@ -1316,7 +1531,9 @@ fn test_dictation_context_bounds_and_replacement(env: &mut TestEnv) -> TestOutco
     let (ce1, _) = try_fail!(p.expect_event("context", SHORT_TIMEOUT));
     check!(
         ce1.pointer("/context/field_kind").and_then(Value::as_str) == Some("code")
-            && is_absent_or_null(&ce1["context"], "location"),
+            && is_absent_or_null(&ce1["context"], "location")
+            && is_absent_or_null(&ce1["context"], "title")
+            && is_absent_or_null(&ce1["context"], "items"),
         "context atomic replacement failed: {ce1}"
     );
 
@@ -1349,7 +1566,679 @@ fn test_dictation_context_bounds_and_replacement(env: &mut TestEnv) -> TestOutco
 
     try_fail!(p.call_ok(json!({ "op": "cancel", "session": sid }), SHORT_TIMEOUT));
     try_fail!(c.expect_event("ended", SHORT_TIMEOUT));
-    // Ensure no stale frames left
     let _ = matches!(try_fail!(c.read_frame(Duration::from_millis(20))), ReadEvent::Timeout);
+    TestOutcome::Pass
+}
+
+fn test_dictation_context_asymmetric_processor(env: &mut TestEnv) -> TestOutcome {
+    let app = try_fail!(env.spawn_consumer_app("app_a"));
+    let mut c = try_fail!(app.connect());
+    let mut p0 = try_fail!(env.connect_provider());
+    let mut p1 = try_fail!(env.connect_provider());
+
+    let cf = try_fail!(consumer_hello(&mut c, "org.test.asymctx", "AsymCtx", &["context"]));
+    // Capture Provider deliberately does NOT negotiate "context"
+    try_fail!(provider_hello_with_role(&mut p0, "NoCtx Capture", Some("capture"), &[]));
+    // Downstream Processor DOES negotiate "context"
+    let p1f = try_fail!(provider_hello_with_role(
+        &mut p1,
+        "HasCtx Processor",
+        Some("processor"),
+        &["context"]
+    ));
+    if !has_feature(&cf, "context") || !has_feature(&p1f, "context") {
+        return TestOutcome::Skip("Broker did not negotiate context on Consumer + Processor".into());
+    }
+    try_outcome!(env.focus_app(&app));
+
+    let init_ctx = json!({
+        "field_kind": "comment",
+        "title": "PR #101",
+        "items": [{ "kind": "quoted_excerpt", "text": "initial quote" }]
+    });
+    let (sid, _, start_ev) = try_fail!(start_captured_session(&mut c, &mut p0, Some(init_ctx)));
+    check!(
+        is_absent_or_null(&start_ev, "context"),
+        "Capture Provider without context must NOT receive start_session.context: {start_ev}"
+    );
+
+    // Mid-session context update while P0 is active -> stored on session, NOT sent to P0
+    let updated_ctx = json!({
+        "field_kind": "comment",
+        "language": "rust",
+        "title": "PR #101 Updated",
+        "summary": "Refined task summary",
+        "items": [
+            { "kind": "conversation_turn", "role": "assistant", "text": "Checked invariants." },
+            { "kind": "quoted_excerpt", "label": "Target", "text": "invariants" }
+        ]
+    });
+    try_fail!(c.call_ok(
+        json!({ "op": "context", "session": sid, "context": updated_ctx }),
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p0.expect_silence(Duration::from_millis(120)));
+
+    // P0 completes -> P1 MUST receive the stored updated context on process_session!
+    try_fail!(p0.call_ok(
+        json!({ "op": "complete", "session": sid, "transcript": { "text": "raw dictation" } }),
+        SHORT_TIMEOUT,
+    ));
+    let (proc_ev, _) = try_fail!(p1.expect_event("process_session", SHORT_TIMEOUT));
+    try_fail!(validate_process_session(&proc_ev));
+    check!(
+        proc_ev.get("session").and_then(Value::as_str) == Some(sid.as_str())
+            && proc_ev.pointer("/context/title").and_then(Value::as_str) == Some("PR #101 Updated")
+            && proc_ev.pointer("/context/summary").and_then(Value::as_str)
+                == Some("Refined task summary")
+            && proc_ev
+                .pointer("/context/items/1/kind")
+                .and_then(Value::as_str)
+                == Some("quoted_excerpt"),
+        "Processor did not receive asymmetrically stored Consumer context: {proc_ev}"
+    );
+
+    try_fail!(p1.call_ok(
+        json!({ "op": "complete", "session": sid, "transcript": { "text": "Refined dictation." } }),
+        SHORT_TIMEOUT,
+    ));
+    let (tr, _) = try_fail!(c.expect_event("transcript", SHORT_TIMEOUT));
+    check!(
+        tr.pointer("/transcript/text").and_then(Value::as_str) == Some("Refined dictation."),
+        "unexpected final transcript: {tr}"
+    );
+    try_fail!(c.call_ok(json!({ "op": "ack", "session": sid, "applied": true }), SHORT_TIMEOUT));
+    try_fail!(p0.expect_event("finished", SHORT_TIMEOUT));
+    TestOutcome::Pass
+}
+
+fn test_live_transcript_edit_flow_and_validation(env: &mut TestEnv) -> TestOutcome {
+    let app_a = try_fail!(env.spawn_consumer_app("app_a"));
+    let app_b = try_fail!(env.spawn_consumer_app("app_b"));
+    let mut ca = try_fail!(app_a.connect());
+    let mut ca_no_edit = try_fail!(app_a.connect());
+    let mut cb = try_fail!(app_b.connect());
+    let mut p = try_fail!(env.connect_provider());
+
+    let cf = try_fail!(consumer_hello(
+        &mut ca,
+        "org.test.lte.a",
+        "LTE A",
+        &["live_transcript", "live_transcript_edit"]
+    ));
+    try_fail!(consumer_hello(
+        &mut ca_no_edit,
+        "org.test.lte.noedit",
+        "LTE NoEdit",
+        &["live_transcript"]
+    ));
+    try_fail!(consumer_hello(
+        &mut cb,
+        "org.test.lte.b",
+        "LTE B",
+        &["live_transcript", "live_transcript_edit"]
+    ));
+    let pf = try_fail!(provider_hello(
+        &mut p,
+        "LTE Provider",
+        &["live_transcript", "live_transcript_edit"]
+    ));
+    if !has_feature(&cf, "live_transcript_edit") || !has_feature(&pf, "live_transcript_edit") {
+        return TestOutcome::Skip("Broker did not negotiate live_transcript_edit".into());
+    }
+
+    try_outcome!(env.focus_app(&app_a));
+
+    // 1) Consumer WITHOUT live_transcript_edit -> unsupported_feature
+    let (sid_no, _, _) = try_fail!(start_captured_session(&mut ca_no_edit, &mut p, None));
+    try_fail!(ca_no_edit.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid_no,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "nope" }
+        }),
+        "unsupported_feature",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(ca_no_edit.call_ok(json!({ "op": "cancel", "session": sid_no }), SHORT_TIMEOUT));
+    try_fail!(p.expect_event("ended", SHORT_TIMEOUT));
+
+    // 2) Full validation & relay on negotiated session
+    let (sid, snap, _) = try_fail!(start_captured_session(&mut ca, &mut p, None));
+    let snap_feats = snap["features"].as_array().unwrap();
+    check!(
+        snap_feats.iter().any(|v| v == "live_transcript_edit"),
+        "SessionSnapshot missing live_transcript_edit: {snap}"
+    );
+
+    // Before any edits (last_edit_revision == 0): acked_edit_revision > 0 MUST fail invalid_argument!
+    try_fail!(p.call_err(
+        json!({
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 1, "stable": "x", "tentative": "", "acked_edit_revision": 1 }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_err(
+        json!({
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "x", "acked_edit_revision": 1 }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+
+    // Non-owner Consumer B -> unknown_session
+    try_fail!(cb.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "hijack" }
+        }),
+        "unknown_session",
+        SHORT_TIMEOUT,
+    ));
+
+    // edit_revision: 0 -> invalid_argument; base_revision > last_revision (0) -> invalid_argument
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 0, "base_revision": 0, "text": "zero" }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 1, "text": "future base" }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+
+    // edit_revision: 1, base_revision: 0 before any live_transcript -> valid and relayed!
+    try_fail!(ca.call_ok(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "pre-preview edit" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let (ev1, _) = try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+    try_fail!(validate_live_transcript_edit(&ev1["edit"]));
+    check!(
+        ev1.get("session").and_then(Value::as_str) == Some(sid.as_str())
+            && ev1.pointer("/edit/edit_revision").and_then(Value::as_u64) == Some(1)
+            && ev1.pointer("/edit/base_revision").and_then(Value::as_u64) == Some(0)
+            && ev1.pointer("/edit/text").and_then(Value::as_str) == Some("pre-preview edit"),
+        "unexpected live_transcript_edit event: {ev1}"
+    );
+
+    // Duplicate edit_revision 1 -> invalid_argument
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "dup" }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+
+    // Provider sends live_transcript rev 2 acknowledging edit 1 (acked_edit_revision: 2 rejected!)
+    try_fail!(p.call_err(
+        json!({
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 2, "stable": "x", "tentative": "", "acked_edit_revision": 2 }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_ok(
+        json!({
+            "op": "live_transcript",
+            "session": sid,
+            "transcript": { "revision": 2, "stable": "pre-preview edit ", "tentative": "more", "acked_edit_revision": 1 }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let (lt2, _) = try_fail!(ca.expect_event("live_transcript", SHORT_TIMEOUT));
+    check!(
+        lt2.pointer("/transcript/revision").and_then(Value::as_u64) == Some(2)
+            && lt2.pointer("/transcript/acked_edit_revision").and_then(Value::as_u64) == Some(1),
+        "acked_edit_revision not relayed on live_transcript: {lt2}"
+    );
+
+    // base_revision: 3 > last_revision: 2 -> invalid_argument
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 3, "base_revision": 3, "text": "bad base" }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+
+    // Gap in edit_revision (3 > 1) with base_revision 2 -> valid; decreasing edit_revision 2 -> invalid_argument
+    try_fail!(ca.call_ok(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 3, "base_revision": 2, "text": "RFC-Draft edit" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let (ev3, _) = try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+    check!(
+        ev3.pointer("/edit/edit_revision").and_then(Value::as_u64) == Some(3)
+            && ev3.pointer("/edit/base_revision").and_then(Value::as_u64) == Some(2),
+        "unexpected edit 3 event: {ev3}"
+    );
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 2, "base_revision": 2, "text": "regressed" }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+
+    // Valid in Processing!
+    try_fail!(p.call_ok(
+        json!({ "op": "status", "session": sid, "status": { "phase": "processing", "state": "ok" } }),
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(ca.expect_event("status", SHORT_TIMEOUT));
+    try_fail!(ca.call_ok(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 4, "base_revision": 2, "text": "processing edit" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let (ev4, _) = try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+    check!(
+        ev4.pointer("/edit/edit_revision").and_then(Value::as_u64) == Some(4),
+        "live_transcript_edit in Processing not relayed: {ev4}"
+    );
+
+    // Final complete: acked_edit_revision: 5 (> 4) -> invalid_argument; acked_edit_revision: 4 -> ok & relayed!
+    try_fail!(p.call_err(
+        json!({
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "bad ack", "acked_edit_revision": 5 }
+        }),
+        "invalid_argument",
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.call_ok(
+        json!({
+            "op": "complete",
+            "session": sid,
+            "transcript": { "text": "processing edit.", "acked_edit_revision": 4 }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    let (tr, _) = try_fail!(ca.expect_event("transcript", SHORT_TIMEOUT));
+    check!(
+        tr.pointer("/transcript/text").and_then(Value::as_str) == Some("processing edit.")
+            && tr.pointer("/transcript/acked_edit_revision").and_then(Value::as_u64) == Some(4),
+        "acked_edit_revision not relayed on final transcript: {tr}"
+    );
+
+    // Delivering phase -> live_transcript_edit MUST fail invalid_state!
+    try_fail!(ca.call_err(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 5, "base_revision": 2, "text": "too late" }
+        }),
+        "invalid_state",
+        SHORT_TIMEOUT,
+    ));
+
+    try_fail!(ca.call_ok(json!({ "op": "ack", "session": sid, "applied": true }), SHORT_TIMEOUT));
+    try_fail!(p.expect_event("finished", SHORT_TIMEOUT));
+    TestOutcome::Pass
+}
+
+fn test_live_transcript_edit_no_timer_reset(env: &mut TestEnv) -> TestOutcome {
+    let app = try_fail!(env.spawn_consumer_app("app_a"));
+    let mut c = try_fail!(app.connect());
+    let mut p = try_fail!(env.connect_provider());
+
+    let cf = try_fail!(consumer_hello(
+        &mut c,
+        "org.test.ltestall",
+        "LTEStall",
+        &["live_transcript", "live_transcript_edit"]
+    ));
+    let pf = try_fail!(provider_hello(
+        &mut p,
+        "LTEStall Provider",
+        &["live_transcript", "live_transcript_edit"]
+    ));
+    if !has_feature(&cf, "live_transcript_edit") || !has_feature(&pf, "live_transcript_edit") {
+        return TestOutcome::Skip("Broker did not negotiate live_transcript_edit".into());
+    }
+    try_outcome!(env.focus_app(&app));
+    let (sid, _, _) = try_fail!(start_captured_session(&mut c, &mut p, None));
+
+    // Send live_transcript_edit halfway through STALL_TIMEOUT (1 s) — MUST NOT reset Provider timer!
+    let t0 = Instant::now();
+    thread::sleep(Duration::from_millis(450));
+    try_fail!(c.call_ok(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 1, "base_revision": 0, "text": "typing" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+    try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+    thread::sleep(Duration::from_millis(350));
+    try_fail!(c.call_ok(
+        json!({
+            "op": "live_transcript_edit",
+            "session": sid,
+            "edit": { "edit_revision": 2, "base_revision": 0, "text": "still typing" }
+        }),
+        SHORT_TIMEOUT,
+    ));
+
+    let (st, _) = try_fail!(c.expect_event("status", Duration::from_millis(1200)));
+    check!(
+        st.pointer("/status/stalled").and_then(Value::as_bool) == Some(true),
+        "expected stalled=true despite live_transcript_edit traffic, got {st}"
+    );
+    check!(
+        t0.elapsed() < Duration::from_millis(1800),
+        "STALL_TIMEOUT was delayed/reset by live_transcript_edit ({:?})",
+        t0.elapsed()
+    );
+
+    try_fail!(p.call_ok(json!({ "op": "cancel", "session": sid }), SHORT_TIMEOUT));
+    try_fail!(c.expect_event("ended", SHORT_TIMEOUT));
+    TestOutcome::Pass
+}
+
+fn test_live_transcript_edit_claim_and_asymmetric_processor(env: &mut TestEnv) -> TestOutcome {
+    let app_a = try_fail!(env.spawn_consumer_app("app_a"));
+    let app_b = try_fail!(env.spawn_consumer_app("app_b"));
+
+    // Part 1: Claim transfer drops prior owner's queued edit, exposes last_edit_revision,
+    // clears latest_live_edit, and enforces monotonic edit_revision > last_edit_revision!
+    {
+        let mut ca = try_fail!(app_a.connect());
+        let mut cb = try_fail!(app_b.connect());
+        let mut p = try_fail!(env.connect_provider());
+
+        let cfa = try_fail!(consumer_hello(
+            &mut ca,
+            "org.test.ltec.a",
+            "LTEC A",
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        let cfb = try_fail!(consumer_hello(
+            &mut cb,
+            "org.test.ltec.b",
+            "LTEC B",
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        let pf = try_fail!(provider_hello(
+            &mut p,
+            "LTEC Provider",
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        if !has_feature(&cfa, "live_transcript_edit")
+            || !has_feature(&cfb, "live_transcript_edit")
+            || !has_feature(&pf, "live_transcript_edit")
+        {
+            return TestOutcome::Skip("Broker did not negotiate live_transcript_edit".into());
+        }
+
+        try_outcome!(env.focus_app(&app_a));
+        let (sid, _, _) = try_fail!(start_captured_session(&mut ca, &mut p, None));
+        try_fail!(p.call_ok(
+            json!({
+                "op": "live_transcript",
+                "session": sid,
+                "transcript": { "revision": 1, "stable": "draft ", "tentative": "one" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        try_fail!(ca.expect_event("live_transcript", SHORT_TIMEOUT));
+
+        // App A sends edit_revision=2, then queues edit_revision=5 right before App B claims
+        try_fail!(ca.call_ok(
+            json!({
+                "op": "live_transcript_edit",
+                "session": sid,
+                "edit": { "edit_revision": 2, "base_revision": 1, "text": "edit two" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+        try_fail!(ca.call_ok(
+            json!({
+                "op": "live_transcript_edit",
+                "session": sid,
+                "edit": { "edit_revision": 5, "base_revision": 1, "text": "CONFIDENTIAL_EDIT_A" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+
+        // App B claims!
+        try_outcome!(env.focus_app(&app_b));
+        let (snap_b, _) = try_fail!(cb.call_ok(json!({ "op": "claim" }), SHORT_TIMEOUT));
+        try_fail!(validate_session_snapshot(&snap_b));
+        check!(
+            snap_b.get("last_edit_revision").and_then(Value::as_u64) == Some(5),
+            "claim SessionSnapshot must expose last_edit_revision=5, got {snap_b}"
+        );
+        try_fail!(ca.expect_event("ended", SHORT_TIMEOUT));
+
+        // Provider receives target_updated and MUST NOT receive A's queued edit AFTER target_updated!
+        let (tu, _) = try_fail!(p.expect_event("target_updated", SHORT_TIMEOUT));
+        try_fail!(validate_target_binding(&tu));
+        let after = try_fail!(p.drain_for(Duration::from_millis(150)));
+        check!(
+            !after
+                .iter()
+                .any(|e| e.get("event").and_then(Value::as_str) == Some("live_transcript_edit")),
+            "stale live_transcript_edit from prior owner arrived AFTER target_updated: {after:?}"
+        );
+
+        // App B's next edit_revision MUST be strictly greater than 5!
+        for bad_rev in [1u64, 5u64] {
+            try_fail!(cb.call_err(
+                json!({
+                    "op": "live_transcript_edit",
+                    "session": sid,
+                    "edit": { "edit_revision": bad_rev, "base_revision": 1, "text": "bad rev" }
+                }),
+                "invalid_argument",
+                SHORT_TIMEOUT,
+            ));
+        }
+        try_fail!(cb.call_ok(
+            json!({
+                "op": "live_transcript_edit",
+                "session": sid,
+                "edit": { "edit_revision": 6, "base_revision": 1, "text": "app B edit 6" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        let (ev6, _) = try_fail!(p.expect_event("live_transcript_edit", SHORT_TIMEOUT));
+        check!(
+            ev6.pointer("/edit/edit_revision").and_then(Value::as_u64) == Some(6)
+                && ev6.pointer("/edit/text").and_then(Value::as_str) == Some("app B edit 6"),
+            "unexpected post-claim edit event: {ev6}"
+        );
+        try_fail!(cb.call_ok(json!({ "op": "cancel", "session": sid }), SHORT_TIMEOUT));
+        try_fail!(p.expect_event("ended", SHORT_TIMEOUT));
+    }
+
+    // Part 2: Asymmetric storage — Capture Provider does NOT negotiate live_transcript_edit,
+    // Consumer sends edit during Capturing, and downstream Processor DOES negotiate it ->
+    // Processor receives latest_edit on process_session!
+    {
+        let mut c = try_fail!(app_a.connect());
+        let mut p0 = try_fail!(env.connect_provider());
+        let mut p1 = try_fail!(env.connect_provider());
+
+        let cf = try_fail!(consumer_hello(
+            &mut c,
+            "org.test.asymedit",
+            "AsymEdit",
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        try_fail!(provider_hello_with_role(
+            &mut p0,
+            "NoEdit Capture",
+            Some("capture"),
+            &["live_transcript"]
+        ));
+        let p1f = try_fail!(provider_hello_with_role(
+            &mut p1,
+            "HasEdit Processor",
+            Some("processor"),
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        if !has_feature(&cf, "live_transcript_edit") || !has_feature(&p1f, "live_transcript_edit") {
+            return TestOutcome::Skip(
+                "Broker did not negotiate live_transcript_edit on Consumer + Processor".into(),
+            );
+        }
+
+        try_outcome!(env.focus_app(&app_a));
+        let (sid, _, _) = try_fail!(start_captured_session(&mut c, &mut p0, None));
+        try_fail!(p0.call_ok(
+            json!({
+                "op": "live_transcript",
+                "session": sid,
+                "transcript": { "revision": 1, "stable": "ship the ", "tentative": "draft" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        try_fail!(c.expect_event("live_transcript", SHORT_TIMEOUT));
+
+        // Consumer sends live_transcript_edit while P0 (without live_transcript_edit) is active
+        try_fail!(c.call_ok(
+            json!({
+                "op": "live_transcript_edit",
+                "session": sid,
+                "edit": { "edit_revision": 1, "base_revision": 1, "text": "ship the RFC-Draft" }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        // P0 must NOT receive live_transcript_edit event
+        try_fail!(p0.expect_silence(Duration::from_millis(120)));
+
+        // P0 completes -> P1 MUST receive latest_edit and last_revision=1 on process_session!
+        try_fail!(p0.call_ok(
+            json!({ "op": "complete", "session": sid, "transcript": { "text": "ship the draft" } }),
+            SHORT_TIMEOUT,
+        ));
+        let (proc_ev, _) = try_fail!(p1.expect_event("process_session", SHORT_TIMEOUT));
+        try_fail!(validate_process_session(&proc_ev));
+        check!(
+            proc_ev.get("last_revision").and_then(Value::as_u64) == Some(1)
+                && proc_ev
+                    .pointer("/latest_edit/edit_revision")
+                    .and_then(Value::as_u64)
+                    == Some(1)
+                && proc_ev
+                    .pointer("/latest_edit/base_revision")
+                    .and_then(Value::as_u64)
+                    == Some(1)
+                && proc_ev.pointer("/latest_edit/text").and_then(Value::as_str)
+                    == Some("ship the RFC-Draft"),
+            "Processor did not receive asymmetrically stored latest_edit: {proc_ev}"
+        );
+
+        // P1 completes incorporating edit 1 -> Consumer gets transcript with acked_edit_revision=1
+        try_fail!(p1.call_ok(
+            json!({
+                "op": "complete",
+                "session": sid,
+                "transcript": { "text": "Ship the RFC-Draft.", "acked_edit_revision": 1 }
+            }),
+            SHORT_TIMEOUT,
+        ));
+        let (tr, _) = try_fail!(c.expect_event("transcript", SHORT_TIMEOUT));
+        check!(
+            tr.pointer("/transcript/text").and_then(Value::as_str) == Some("Ship the RFC-Draft.")
+                && tr
+                    .pointer("/transcript/acked_edit_revision")
+                    .and_then(Value::as_u64)
+                    == Some(1),
+            "final transcript missing acked_edit_revision from processor: {tr}"
+        );
+        try_fail!(c.call_ok(json!({ "op": "ack", "session": sid, "applied": true }), SHORT_TIMEOUT));
+        try_fail!(p0.expect_event("finished", SHORT_TIMEOUT));
+    }
+
+    // Part 3: Processor WITHOUT live_transcript_edit MUST NOT receive latest_edit
+    {
+        let mut c = try_fail!(app_a.connect());
+        let mut p0 = try_fail!(env.connect_provider());
+        let mut p_no = try_fail!(env.connect_provider());
+
+        let cf = try_fail!(consumer_hello(
+            &mut c,
+            "org.test.noeditproc",
+            "NoEditProc",
+            &["live_transcript", "live_transcript_edit"]
+        ));
+        try_fail!(provider_hello_with_role(&mut p0, "Cap", Some("capture"), &[]));
+        try_fail!(provider_hello_with_role(
+            &mut p_no,
+            "NoEdit Processor",
+            Some("processor"),
+            &["live_transcript"]
+        ));
+        if has_feature(&cf, "live_transcript_edit") {
+            try_outcome!(env.focus_app(&app_a));
+            let (sid, _, _) = try_fail!(start_captured_session(&mut c, &mut p0, None));
+            try_fail!(c.call_ok(
+                json!({
+                    "op": "live_transcript_edit",
+                    "session": sid,
+                    "edit": { "edit_revision": 1, "base_revision": 0, "text": "hidden from proc" }
+                }),
+                SHORT_TIMEOUT,
+            ));
+            try_fail!(p0.call_ok(
+                json!({ "op": "complete", "session": sid, "transcript": { "text": "raw" } }),
+                SHORT_TIMEOUT,
+            ));
+            let (proc_ev, _) = try_fail!(p_no.expect_event("process_session", SHORT_TIMEOUT));
+            try_fail!(validate_process_session(&proc_ev));
+            check!(
+                is_absent_or_null(&proc_ev, "latest_edit"),
+                "Processor without live_transcript_edit must not receive latest_edit: {proc_ev}"
+            );
+            try_fail!(p_no.call_ok(
+                json!({ "op": "complete", "session": sid, "transcript": { "text": "done" } }),
+                SHORT_TIMEOUT,
+            ));
+            try_fail!(c.expect_event("transcript", SHORT_TIMEOUT));
+            try_fail!(c.call_ok(json!({ "op": "ack", "session": sid, "applied": true }), SHORT_TIMEOUT));
+            try_fail!(p0.expect_event("finished", SHORT_TIMEOUT));
+        }
+    }
     TestOutcome::Pass
 }

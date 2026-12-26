@@ -94,7 +94,7 @@ func dialDirect(t *testing.T, sockPath string) *Conn {
 }
 
 func allCoreFeatures() []string {
-	return []string{"visualization", "live_transcript", "end_intent", "context"}
+	return []string{"visualization", "live_transcript", "live_transcript_edit", "end_intent", "context"}
 }
 
 func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []string) (uint32, []string) {
@@ -127,10 +127,18 @@ func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []stri
 
 func helloProvider(t *testing.T, c *Conn, name string, features []string) (uint32, []string) {
 	t.Helper()
+	return helloProviderWithRole(t, c, name, "", features)
+}
+
+func helloProviderWithRole(t *testing.T, c *Conn, name, role string, features []string) (uint32, []string) {
+	t.Helper()
 	fields := map[string]any{
 		"major": 0,
 		"minor": 1,
 		"name":  name,
+	}
+	if role != "" {
+		fields["role"] = role
 	}
 	if features != nil {
 		fields["features"] = features

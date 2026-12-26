@@ -8,6 +8,8 @@ use crate::png::validate_icon_png_base64;
 
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const MAX_CONTEXT_TEXT_BYTES: usize = 4_096;
+pub const MAX_CONTEXT_ITEMS: usize = 32;
+pub const MAX_CONTEXT_TOTAL_BYTES: usize = 65_536;
 pub const MAX_CONTEXT_VOCABULARY: usize = 128;
 pub const MAX_FEATURES: usize = 64;
 pub const MAX_VISUALIZATION_BANDS: usize = 16;
@@ -308,6 +310,10 @@ pub fn is_positive_safe_int(v: &Value) -> bool {
     v.as_u64().is_some_and(|n| (1..=MAX_SAFE_INT).contains(&n))
 }
 
+pub fn is_non_negative_safe_int(v: &Value) -> bool {
+    v.as_u64().is_some_and(|n| n <= MAX_SAFE_INT)
+}
+
 pub fn is_normalized_unit(v: &Value) -> bool {
     v.as_f64()
         .is_some_and(|f| f.is_finite() && (0.0..=1.0).contains(&f))
@@ -477,6 +483,31 @@ pub fn validate_live_transcript(v: &Value) -> Result<(), String> {
     if !obj.get("tentative").is_some_and(Value::is_string) {
         return Err("LiveTranscript.tentative must be a string".into());
     }
+    if let Some(acked) = obj.get("acked_edit_revision") {
+        if !acked.is_null() && !is_non_negative_safe_int(acked) {
+            return Err(format!("invalid LiveTranscript.acked_edit_revision {acked}"));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_live_transcript_edit(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("LiveTranscriptEdit must be an object")?;
+    let edit_rev = obj
+        .get("edit_revision")
+        .ok_or("LiveTranscriptEdit.edit_revision missing")?;
+    if !is_positive_safe_int(edit_rev) {
+        return Err(format!("invalid LiveTranscriptEdit.edit_revision {edit_rev}"));
+    }
+    let base_rev = obj
+        .get("base_revision")
+        .ok_or("LiveTranscriptEdit.base_revision missing")?;
+    if !is_non_negative_safe_int(base_rev) {
+        return Err(format!("invalid LiveTranscriptEdit.base_revision {base_rev}"));
+    }
+    if !obj.get("text").is_some_and(Value::is_string) {
+        return Err("LiveTranscriptEdit.text must be a string".into());
+    }
     Ok(())
 }
 
@@ -493,28 +524,83 @@ pub fn validate_transcript(v: &Value) -> Result<(), String> {
     if text.is_empty() && !submit {
         return Err("Transcript.text cannot be empty unless submit is true".into());
     }
+    if let Some(acked) = obj.get("acked_edit_revision") {
+        if !acked.is_null() && !is_non_negative_safe_int(acked) {
+            return Err(format!("invalid Transcript.acked_edit_revision {acked}"));
+        }
+    }
     Ok(())
+}
+
+pub fn validate_context_item(v: &Value) -> Result<usize, String> {
+    let obj = v.as_object().ok_or("ContextItem must be an object")?;
+    let kind = obj
+        .get("kind")
+        .and_then(Value::as_str)
+        .ok_or("ContextItem.kind missing or not string")?;
+    if !is_open_code(kind) {
+        return Err(format!("invalid ContextItem.kind {kind:?}"));
+    }
+    for field in ["role", "label"] {
+        if let Some(val) = obj.get(field) {
+            if !val.is_null() {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("ContextItem.{field} must be string or null"))?;
+                if !is_non_empty_identifier(s) {
+                    return Err(format!("invalid ContextItem.{field} {s:?}"));
+                }
+            }
+        }
+    }
+    if let Some(lang) = obj.get("language") {
+        if !lang.is_null() {
+            let s = lang
+                .as_str()
+                .ok_or("ContextItem.language must be string or null")?;
+            if !is_open_code(s) {
+                return Err(format!("invalid ContextItem.language {s:?}"));
+            }
+        }
+    }
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .ok_or("ContextItem.text missing or not string")?;
+    if !is_context_text(text) {
+        return Err("invalid ContextText in ContextItem.text".into());
+    }
+    Ok(text.len())
 }
 
 pub fn validate_dictation_context(v: &Value) -> Result<(), String> {
     let obj = v.as_object().ok_or("DictationContext must be an object")?;
-    if let Some(fk) = obj.get("field_kind") {
-        if !fk.is_null() {
-            let s = fk.as_str().ok_or("field_kind must be string or null")?;
-            if !is_open_code(s) {
-                return Err(format!("invalid field_kind {s:?}"));
+    for field in ["field_kind", "language"] {
+        if let Some(val) = obj.get(field) {
+            if !val.is_null() {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("{field} must be string or null"))?;
+                if !is_open_code(s) {
+                    return Err(format!("invalid {field} {s:?}"));
+                }
             }
         }
     }
-    if let Some(loc) = obj.get("location") {
-        if !loc.is_null() {
-            let s = loc.as_str().ok_or("location must be string or null")?;
-            if !is_non_empty_identifier(s) {
-                return Err(format!("invalid location {s:?}"));
+    for field in ["location", "title"] {
+        if let Some(val) = obj.get(field) {
+            if !val.is_null() {
+                let s = val
+                    .as_str()
+                    .ok_or_else(|| format!("{field} must be string or null"))?;
+                if !is_non_empty_identifier(s) {
+                    return Err(format!("invalid {field} {s:?}"));
+                }
             }
         }
     }
-    for field in ["before_cursor", "selected", "after_cursor", "surrounding"] {
+    let mut total_bytes: usize = 0;
+    for field in ["summary", "before_cursor", "selected", "after_cursor"] {
         if let Some(val) = obj.get(field) {
             if !val.is_null() {
                 let s = val
@@ -523,8 +609,30 @@ pub fn validate_dictation_context(v: &Value) -> Result<(), String> {
                 if !is_context_text(s) {
                     return Err(format!("invalid ContextText in {field}"));
                 }
+                total_bytes = total_bytes.saturating_add(s.len());
             }
         }
+    }
+    if let Some(items) = obj.get("items") {
+        if !items.is_null() {
+            let arr = items.as_array().ok_or("items must be array or null")?;
+            if arr.len() > MAX_CONTEXT_ITEMS {
+                return Err(format!(
+                    "items length {} exceeds MAX_CONTEXT_ITEMS ({MAX_CONTEXT_ITEMS})",
+                    arr.len()
+                ));
+            }
+            for (i, item) in arr.iter().enumerate() {
+                let item_bytes = validate_context_item(item)
+                    .map_err(|e| format!("items[{i}]: {e}"))?;
+                total_bytes = total_bytes.saturating_add(item_bytes);
+            }
+        }
+    }
+    if total_bytes > MAX_CONTEXT_TOTAL_BYTES {
+        return Err(format!(
+            "combined context text bytes {total_bytes} exceeds MAX_CONTEXT_TOTAL_BYTES ({MAX_CONTEXT_TOTAL_BYTES})"
+        ));
     }
     if let Some(vocab) = obj.get("vocabulary") {
         if !vocab.is_null() {
@@ -752,10 +860,15 @@ pub fn validate_session_snapshot(v: &Value) -> Result<(), String> {
             validate_live_transcript(lt)?;
         }
     }
+    if let Some(ler) = obj.get("last_edit_revision") {
+        if !is_non_negative_safe_int(ler) {
+            return Err(format!("invalid SessionSnapshot.last_edit_revision {ler}"));
+        }
+    }
     Ok(())
 }
 
-/// Validate `TargetBinding` fields shared by Provider `start_session` and `target_updated`.
+/// Validate `TargetBinding` fields shared by Provider `start_session`, `process_session`, and `target_updated`.
 pub fn validate_target_binding(v: &Value) -> Result<(), String> {
     let obj = v.as_object().ok_or("TargetBinding must be an object")?;
     let sid = obj
@@ -800,6 +913,81 @@ pub fn validate_target_binding(v: &Value) -> Result<(), String> {
     }
     if !captured && !features.is_empty() {
         return Err("TargetBinding.features must be empty when captured=false".into());
+    }
+    Ok(())
+}
+
+/// Validate Provider `process_session` event per RFC §7.5 and `ddp-provider.schema.json`.
+pub fn validate_process_session(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("process_session must be an object")?;
+    if obj.get("event").and_then(Value::as_str) != Some("process_session") {
+        return Err(format!(
+            "expected event='process_session', got {:?}",
+            obj.get("event")
+        ));
+    }
+    validate_target_binding(v)?;
+    let tr = obj
+        .get("transcript")
+        .ok_or("process_session.transcript missing")?;
+    validate_transcript(tr)?;
+    let last_rev = obj
+        .get("last_revision")
+        .ok_or("process_session.last_revision missing")?;
+    if !is_non_negative_safe_int(last_rev) {
+        return Err(format!("invalid process_session.last_revision {last_rev}"));
+    }
+    let features = validate_feature_list(
+        obj.get("features")
+            .ok_or("process_session.features missing")?,
+    )?;
+    if let Some(edit) = obj.get("latest_edit") {
+        if !edit.is_null() {
+            if !features.iter().any(|f| f == "live_transcript_edit") {
+                return Err(
+                    "process_session.latest_edit must be null/omitted when 'live_transcript_edit' not in features"
+                        .into(),
+                );
+            }
+            validate_live_transcript_edit(edit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate Provider `finished` event per RFC §7.4 & §7.6.
+pub fn validate_finished_event(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("finished event must be an object")?;
+    if obj.get("event").and_then(Value::as_str) != Some("finished") {
+        return Err(format!(
+            "expected event='finished', got {:?}",
+            obj.get("event")
+        ));
+    }
+    let sid = obj
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("finished.session missing")?;
+    if !is_session_id(sid) {
+        return Err(format!("invalid finished.session {sid:?}"));
+    }
+    if !obj.get("applied").is_some_and(Value::is_boolean) {
+        return Err("finished.applied must be a boolean".into());
+    }
+    if let Some(tr) = obj.get("transcript") {
+        if !tr.is_null() {
+            validate_transcript(tr)?;
+        }
+    }
+    if let Some(msg) = obj.get("message") {
+        if !msg.is_null() {
+            let s = msg
+                .as_str()
+                .ok_or("finished.message must be string or null")?;
+            if !is_diagnostic_message(s) {
+                return Err(format!("invalid finished.message {s:?}"));
+            }
+        }
     }
     Ok(())
 }

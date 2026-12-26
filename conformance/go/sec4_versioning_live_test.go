@@ -285,7 +285,9 @@ func TestLive_Sec4_ForwardCompat_UnknownProps_OpenEnums_UnknownOp(t *testing.T) 
 	if HasFeature(consFeats, "context") {
 		startFields["context"] = map[string]any{
 			"field_kind":         "x_custom_canvas",
+			"language":           "x_custom_dsl",
 			"before_cursor":      "hello ",
+			"items":              []any{map[string]any{"kind": "x_custom_item_kind", "text": "ref", "future_item_prop": 1}},
 			"future_context_tag": "ignored",
 		}
 	}
@@ -296,8 +298,16 @@ func TestLive_Sec4_ForwardCompat_UnknownProps_OpenEnums_UnknownOp(t *testing.T) 
 	startEv, _ := waitForEvent(t, prov, "start_session", 3*time.Second)
 	sessID := startEv.Obj["session"].(string)
 	if HasFeature(consFeats, "context") && HasFeature(provFeats, "context") {
-		if ctxMap, ok := startEv.Obj["context"].(map[string]any); !ok || ctxMap["field_kind"] != "x_custom_canvas" {
-			t.Fatalf("expected unknown open-enum field_kind relayed verbatim, got %v", startEv.Obj["context"])
+		ctxMap, ok := startEv.Obj["context"].(map[string]any)
+		items, _ := ctxMap["items"].([]any)
+		var item0Kind any
+		if len(items) > 0 {
+			if m, ok := items[0].(map[string]any); ok {
+				item0Kind = m["kind"]
+			}
+		}
+		if !ok || ctxMap["field_kind"] != "x_custom_canvas" || ctxMap["language"] != "x_custom_dsl" || item0Kind != "x_custom_item_kind" {
+			t.Fatalf("expected unknown open-enum field_kind/language/item.kind relayed verbatim, got %v", startEv.Obj["context"])
 		}
 	}
 
@@ -450,4 +460,36 @@ func TestLive_Sec4_FeatureIntersection_And_EventSuppression(t *testing.T) {
 	// Clean up.
 	mustCallOK(t, cons, "cancel", map[string]any{"session": sessID})
 	_, _ = waitForEvent(t, prov, "ended", 3*time.Second)
+}
+
+// TestLive_Sec4_LiveTranscriptEdit_FeatureDependency verifies RFC-DRAFT §4.3:
+// advertising ["live_transcript_edit"] WITHOUT "live_transcript" MUST NOT negotiate
+// "live_transcript_edit" in HelloReply.features on Consumer, Capture Provider, or Processor.
+func TestLive_Sec4_LiveTranscriptEdit_FeatureDependency(t *testing.T) {
+	cfg := requireLiveBroker(t)
+	consSock, provSock := requireBothSocks(t, cfg)
+
+	t.Run("consumer", func(t *testing.T) {
+		c := dialDirect(t, consSock)
+		_, negotiated := helloConsumer(t, c, "org.conformance.ltedep", "LTEDep", []string{"live_transcript_edit", "context"})
+		if HasFeature(negotiated, "live_transcript_edit") {
+			t.Fatalf("Broker negotiated live_transcript_edit on Consumer without live_transcript: %v", negotiated)
+		}
+	})
+
+	t.Run("capture_provider", func(t *testing.T) {
+		p := dialDirect(t, provSock)
+		_, negotiated := helloProviderWithRole(t, p, "LTEDep Cap", "capture", []string{"live_transcript_edit", "visualization"})
+		if HasFeature(negotiated, "live_transcript_edit") {
+			t.Fatalf("Broker negotiated live_transcript_edit on Capture Provider without live_transcript: %v", negotiated)
+		}
+	})
+
+	t.Run("processor_provider", func(t *testing.T) {
+		p := dialDirect(t, provSock)
+		_, negotiated := helloProviderWithRole(t, p, "LTEDep Proc", "processor", []string{"live_transcript_edit", "context"})
+		if HasFeature(negotiated, "live_transcript_edit") {
+			t.Fatalf("Broker negotiated live_transcript_edit on Processor Provider without live_transcript: %v", negotiated)
+		}
+	})
 }

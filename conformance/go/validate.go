@@ -310,27 +310,71 @@ func ValidateApplicationInfo(obj map[string]any) error {
 	return nil
 }
 
-// ValidateDictationContext validates DictationContext per RFC-DRAFT §5.4.5.
-func ValidateDictationContext(obj map[string]any) error {
-	if v, ok := obj["field_kind"]; ok && v != nil {
+// ValidateContextItem validates one ContextItem per RFC-DRAFT §5.4.5 and returns its text byte length.
+func ValidateContextItem(obj map[string]any) (int, error) {
+	kind, ok := obj["kind"].(string)
+	if !ok {
+		return 0, errors.New("item.kind must be string")
+	}
+	if err := ValidateOpenCode(kind); err != nil {
+		return 0, fmt.Errorf("item.kind: %w", err)
+	}
+	for _, field := range []string{"role", "label"} {
+		if v, exists := obj[field]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return 0, fmt.Errorf("item.%s must be string or null", field)
+			}
+			if err := ValidateNonEmptyIdentifier(s); err != nil {
+				return 0, fmt.Errorf("item.%s: %w", field, err)
+			}
+		}
+	}
+	if v, exists := obj["language"]; exists && v != nil {
 		s, ok := v.(string)
 		if !ok {
-			return errors.New("context.field_kind must be string or null")
+			return 0, errors.New("item.language must be string or null")
 		}
 		if err := ValidateOpenCode(s); err != nil {
-			return fmt.Errorf("context.field_kind: %w", err)
+			return 0, fmt.Errorf("item.language: %w", err)
 		}
 	}
-	if v, ok := obj["location"]; ok && v != nil {
-		s, ok := v.(string)
-		if !ok {
-			return errors.New("context.location must be string or null")
-		}
-		if err := ValidateNonEmptyIdentifier(s); err != nil {
-			return fmt.Errorf("context.location: %w", err)
+	text, ok := obj["text"].(string)
+	if !ok {
+		return 0, errors.New("item.text must be string")
+	}
+	if err := ValidateContextText(text); err != nil {
+		return 0, fmt.Errorf("item.text: %w", err)
+	}
+	return len(text), nil
+}
+
+// ValidateDictationContext validates structured DictationContext per RFC-DRAFT §5.4.5 & §8.3.
+func ValidateDictationContext(obj map[string]any) error {
+	for _, field := range []string{"field_kind", "language"} {
+		if v, ok := obj[field]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("context.%s must be string or null", field)
+			}
+			if err := ValidateOpenCode(s); err != nil {
+				return fmt.Errorf("context.%s: %w", field, err)
+			}
 		}
 	}
-	for _, field := range []string{"before_cursor", "selected", "after_cursor", "surrounding"} {
+	for _, field := range []string{"location", "title"} {
+		if v, ok := obj[field]; ok && v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return fmt.Errorf("context.%s must be string or null", field)
+			}
+			if err := ValidateNonEmptyIdentifier(s); err != nil {
+				return fmt.Errorf("context.%s: %w", field, err)
+			}
+		}
+	}
+	totalBytes := 0
+	for _, field := range []string{"summary", "before_cursor", "selected", "after_cursor"} {
 		if v, ok := obj[field]; ok && v != nil {
 			s, ok := v.(string)
 			if !ok {
@@ -339,7 +383,31 @@ func ValidateDictationContext(obj map[string]any) error {
 			if err := ValidateContextText(s); err != nil {
 				return fmt.Errorf("context.%s: %w", field, err)
 			}
+			totalBytes += len(s)
 		}
+	}
+	if v, ok := obj["items"]; ok && v != nil {
+		arr, ok := v.([]any)
+		if !ok {
+			return errors.New("context.items must be array or null")
+		}
+		if len(arr) > MaxContextItems {
+			return fmt.Errorf("context.items has %d items (max %d)", len(arr), MaxContextItems)
+		}
+		for i, rawItem := range arr {
+			itemObj, ok := rawItem.(map[string]any)
+			if !ok || itemObj == nil {
+				return fmt.Errorf("context.items[%d] must be object", i)
+			}
+			n, err := ValidateContextItem(itemObj)
+			if err != nil {
+				return fmt.Errorf("context.items[%d]: %w", i, err)
+			}
+			totalBytes += n
+		}
+	}
+	if totalBytes > MaxContextTotalBytes {
+		return fmt.Errorf("combined context text bytes %d exceeds MAX_CONTEXT_TOTAL_BYTES (%d)", totalBytes, MaxContextTotalBytes)
 	}
 	if v, ok := obj["vocabulary"]; ok && v != nil {
 		arr, ok := v.([]any)
@@ -402,6 +470,25 @@ func ValidateLiveTranscript(obj map[string]any) error {
 	if _, ok := obj["tentative"].(string); !ok {
 		return errors.New("live_transcript.tentative must be string")
 	}
+	if v, exists := obj["acked_edit_revision"]; exists && v != nil {
+		if _, err := parseNonNegativeSafeInt(v); err != nil {
+			return fmt.Errorf("live_transcript.acked_edit_revision: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateLiveTranscriptEdit validates LiveTranscriptEdit per RFC-DRAFT §5.4.2.
+func ValidateLiveTranscriptEdit(obj map[string]any) error {
+	if _, err := parsePositiveSafeInt(obj["edit_revision"]); err != nil {
+		return fmt.Errorf("live_transcript_edit.edit_revision: %w", err)
+	}
+	if _, err := parseNonNegativeSafeInt(obj["base_revision"]); err != nil {
+		return fmt.Errorf("live_transcript_edit.base_revision: %w", err)
+	}
+	if _, ok := obj["text"].(string); !ok {
+		return errors.New("live_transcript_edit.text must be string")
+	}
 	return nil
 }
 
@@ -421,6 +508,11 @@ func ValidateTranscript(obj map[string]any) error {
 	}
 	if text == "" && !submit {
 		return errors.New("transcript.text=\"\" is forbidden unless submit=true")
+	}
+	if v, exists := obj["acked_edit_revision"]; exists && v != nil {
+		if _, err := parseNonNegativeSafeInt(v); err != nil {
+			return fmt.Errorf("transcript.acked_edit_revision: %w", err)
+		}
 	}
 	return nil
 }
@@ -544,10 +636,15 @@ func ValidateSessionSnapshot(obj map[string]any) (string, []string, error) {
 			return "", nil, err
 		}
 	}
+	if v, exists := obj["last_edit_revision"]; exists {
+		if _, err := parseNonNegativeSafeInt(v); err != nil {
+			return "", nil, fmt.Errorf("SessionSnapshot.last_edit_revision: %w", err)
+		}
+	}
 	return sess, feats, nil
 }
 
-// ValidateTargetBinding validates start_session / target_updated payloads per ddp-provider.schema.json.
+// ValidateTargetBinding validates start_session / process_session / target_updated payloads per ddp-provider.schema.json.
 func ValidateTargetBinding(obj map[string]any) error {
 	sess, ok := obj["session"].(string)
 	if !ok {
@@ -599,6 +696,76 @@ func ValidateTargetBinding(obj map[string]any) error {
 		}
 		if err := ValidateDictationContext(cObj); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// ValidateProcessSession validates Provider process_session events per RFC-DRAFT §7.5 & ddp-provider.schema.json.
+func ValidateProcessSession(obj map[string]any) error {
+	if obj["event"] != "process_session" {
+		return fmt.Errorf("expected event=process_session, got %v", obj["event"])
+	}
+	if err := ValidateTargetBinding(obj); err != nil {
+		return err
+	}
+	trObj, ok := obj["transcript"].(map[string]any)
+	if !ok || trObj == nil {
+		return errors.New("process_session.transcript must be object")
+	}
+	if err := ValidateTranscript(trObj); err != nil {
+		return fmt.Errorf("process_session.transcript: %w", err)
+	}
+	if _, err := parseNonNegativeSafeInt(obj["last_revision"]); err != nil {
+		return fmt.Errorf("process_session.last_revision: %w", err)
+	}
+	feats, _ := extractStringList(obj["features"], "process_session.features")
+	if v, exists := obj["latest_edit"]; exists && v != nil {
+		if !HasFeature(feats, "live_transcript_edit") {
+			return errors.New("process_session.latest_edit MUST be omitted or null when live_transcript_edit is not in features")
+		}
+		editObj, ok := v.(map[string]any)
+		if !ok {
+			return errors.New("process_session.latest_edit must be object or null")
+		}
+		if err := ValidateLiveTranscriptEdit(editObj); err != nil {
+			return fmt.Errorf("process_session.latest_edit: %w", err)
+		}
+	}
+	return nil
+}
+
+// ValidateFinishedEvent validates Provider finished events per RFC-DRAFT §7.4 & §7.6.
+func ValidateFinishedEvent(obj map[string]any) error {
+	if obj["event"] != "finished" {
+		return fmt.Errorf("expected event=finished, got %v", obj["event"])
+	}
+	sess, ok := obj["session"].(string)
+	if !ok {
+		return errors.New("finished.session must be string")
+	}
+	if err := ValidateSessionID(sess); err != nil {
+		return err
+	}
+	if _, ok := obj["applied"].(bool); !ok {
+		return errors.New("finished.applied must be boolean")
+	}
+	if v, exists := obj["transcript"]; exists && v != nil {
+		trObj, ok := v.(map[string]any)
+		if !ok {
+			return errors.New("finished.transcript must be object or null")
+		}
+		if err := ValidateTranscript(trObj); err != nil {
+			return fmt.Errorf("finished.transcript: %w", err)
+		}
+	}
+	if v, exists := obj["message"]; exists && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return errors.New("finished.message must be string or null")
+		}
+		if err := ValidateDiagnosticMessage(s); err != nil {
+			return fmt.Errorf("finished.message: %w", err)
 		}
 	}
 	return nil
