@@ -1,47 +1,54 @@
-//! Probe native focus without making any explicit activation report.
-use dictation_api::{Application, AudioFeatures, Client, Event, Provider};
+//! Probe native focus without using any test control hooks.
+use dictation_api::{ApplicationInfo, Consumer, ConsumerEvent, Provider, ProviderEvent, Transcript};
 use std::time::{Duration, Instant};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pid: u32 = std::env::args()
-        .nth(1)
-        .ok_or("usage: focus_probe PROCESS_ID")?
-        .parse()?;
-    let application = Client::connect(
-        Application {
-            id: "native-focus-probe".into(),
+    let pid = std::process::id();
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.dictationapi.native_focus_probe".into(),
             name: "Native focus fixture".into(),
-            icon: None,
-            process_id: pid,
+            icon_png: None,
         },
+        Vec::new(),
         None,
     )?;
-    let provider = Provider::connect("Native focus validation", None)?;
+    let provider = Provider::connect("Native focus validation", Vec::new(), None)?;
     let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
-        let session = provider.begin(AudioFeatures::default())?;
-        if let Some(Event::Offer {
+        let session = provider.begin()?;
+        if let Some(ConsumerEvent::Offer {
             session: offered, ..
-        }) = application.next_event(Duration::from_millis(100))?
+        }) = consumer.next_event(Duration::from_millis(150))?
         {
             if offered != session {
                 return Err("unexpected offer".into());
             }
-            application.respond(&session, true, AudioFeatures::default())?;
-            let ready = provider.next_event(Duration::from_secs(2))?;
-            if !matches!(ready,Some(Event::Ready{application:Some(a),..}) if a.process_id==pid) {
-                return Err("wrong native recipient".into());
-            }
-            provider.complete(&session, "native focus transcript", false)?;
+            consumer.accept(&session, None)?;
+            let updated = provider.next_event(Duration::from_secs(2))?;
             if !matches!(
-                application.next_event(Duration::from_secs(2))?,
-                Some(Event::Transcript { .. })
+                updated,
+                Some(ProviderEvent::TargetUpdated { captured: true, .. })
+            ) {
+                return Err("expected captured target_updated".into());
+            }
+            provider.complete(
+                &session,
+                Transcript {
+                    text: "native focus transcript".into(),
+                    submit: false,
+                },
+            )?;
+            if !matches!(
+                consumer.next_event(Duration::from_secs(2))?,
+                Some(ConsumerEvent::Transcript { .. })
             ) {
                 return Err("missing native transcript".into());
             }
-            application.acknowledge(&session, true, None)?;
+            consumer.ack(&session, true, None)?;
             if !matches!(
                 provider.next_event(Duration::from_secs(2))?,
-                Some(Event::Finished { applied: true, .. })
+                Some(ProviderEvent::Finished { applied: true, .. })
             ) {
                 return Err("missing acknowledgement".into());
             }
@@ -49,8 +56,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
         let _ = provider.next_event(Duration::from_secs(1))?;
-        provider.cancel(&session)?;
-        let _ = provider.next_event(Duration::from_secs(1))?;
+        provider.cancel(&session, None, None)?;
+        let _ = consumer.next_event(Duration::from_millis(50))?;
     }
     Err("native focus not observed within 20 seconds".into())
 }

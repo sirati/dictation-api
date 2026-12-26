@@ -1,427 +1,3030 @@
-//! Transport-independent focus and session ownership rules.
-use dictation_protocol::*;
+//! Transport-independent DDP 0.1 (`major = 0`, `minor = 1`) Broker protocol core.
+
+use dictation_protocol::{
+    constants::{
+        CORE_FEATURES, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT, FEATURE_CONTEXT, FEATURE_END_INTENT,
+        FEATURE_LIVE_TRANSCRIPT, FEATURE_VISUALIZATION, FOCUS_QUERY_WINDOW, HELLO_TIMEOUT,
+        OFFER_TIMEOUT, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_TIMEOUT, STALL_TIMEOUT,
+        START_TIMEOUT, disconnected_codes, end_reject_codes, ended_codes, error_codes,
+    },
+    consumer::{ActiveStatusReply, ConsumerEvent, ConsumerRequest, EndReply, SessionSnapshot},
+    provider::{BeginReply, ProviderEvent, ProviderRequest},
+    types::{
+        ApiError, ApplicationInfo, DictationContext, DisconnectedEvent, EmptyOk, HelloReply,
+        LiveTranscript, Role, SessionPhase, SessionStatus, Transcript, VisualizationFrame,
+    },
+    validation::intersect_features,
+    wire::{CommandParseError, HelloMajorCheck, RawCommand},
+};
+use serde::Serialize;
+use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
-type Id = String;
-#[derive(Clone)]
-enum Role {
-    Client(Application, bool),
-    Provider(String),
+/// Opaque per-connection identifier assigned by the transport layer.
+pub type ConnId = String;
+
+/// Default maximum concurrent non-terminal sessions across the Broker (RFC §8.3: `>= 8`).
+pub const DEFAULT_MAX_SESSIONS: usize = 16;
+
+/// Default maximum concurrent authenticated connections per role.
+pub const DEFAULT_MAX_CONNS: usize = 256;
+
+/// Minimum interval between outbound `visualization` events per session (`<= 30 Hz`, RFC §5.4.1).
+const MIN_VIS_INTERVAL: Duration = Duration::from_nanos(33_333_334);
+
+/// Equivalence class of OS processes sharing one focus identity and anti-probing budget (RFC §3.4).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AppInstanceId {
+    Pid(u32),
+    Group(String),
 }
-struct Session {
-    provider: Id,
-    target: Option<Id>,
-    audio: AudioFeatures,
-    phase: Phase,
-    deadline: Instant,
+
+/// Kernel-verified peer process identity attached at IPC accept / D-Bus bridge time (RFC §3.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerIdentity {
+    pub pid: u32,
+    pub start_time: Option<u64>,
+    pub app_instance: AppInstanceId,
 }
-#[derive(PartialEq)]
-enum Phase {
-    Offered,
-    Recording,
+
+impl PeerIdentity {
+    pub fn from_pid(pid: u32) -> Self {
+        Self {
+            pid,
+            start_time: None,
+            app_instance: AppInstanceId::Pid(pid),
+        }
+    }
+}
+
+/// Local Broker policy knobs (RFC §1.2, §9).
+#[derive(Debug, Clone)]
+pub struct BrokerPolicy {
+    /// Denied operations: `(optional role filter, op name, optional pid filter)`.
+    pub denied_ops: Vec<(Option<Role>, String, Option<u32>)>,
+    /// Optional features withheld from `HelloReply.features`.
+    pub denied_features: HashSet<String>,
+    /// Omit `target` metadata from Provider `start_session` and `target_updated` events.
+    pub omit_target: bool,
+    /// Directly reply `{ "accepted": false, "code": "policy" }` to Consumer `end`.
+    pub policy_reject_end: bool,
+    /// Cap on concurrent non-terminal sessions across the Broker.
+    pub max_sessions: usize,
+    /// Cap on concurrent authenticated connections per role (`Consumer` or `Provider`).
+    pub max_conns: usize,
+}
+
+impl Default for BrokerPolicy {
+    fn default() -> Self {
+        Self {
+            denied_ops: Vec::new(),
+            denied_features: HashSet::new(),
+            omit_target: false,
+            policy_reject_end: false,
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            max_conns: DEFAULT_MAX_CONNS,
+        }
+    }
+}
+
+impl BrokerPolicy {
+    fn is_op_denied(&self, role: Role, op: &str, pid: u32) -> bool {
+        self.denied_ops.iter().any(|(r, target_op, target_pid)| {
+            target_op == op
+                && (r.is_none() || *r == Some(role))
+                && (target_pid.is_none() || *target_pid == Some(pid))
+        })
+    }
+}
+
+/// Ordered outbound directive emitted by [`Core`] for the transport layer to execute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoreAction {
+    /// Enqueue `{ "id": id, "ok": ok }` on `conn`.
+    ReplyOk { conn: ConnId, id: u32, ok: Value },
+    /// Enqueue `{ "id": id, "error": error }` on `conn`.
+    ReplyError {
+        conn: ConnId,
+        id: u32,
+        error: ApiError,
+    },
+    /// Enqueue a `ConsumerEvent` on Consumer connection `conn`.
+    ConsumerEvent { conn: ConnId, event: ConsumerEvent },
+    /// Enqueue a `ProviderEvent` on Provider connection `conn`.
+    ProviderEvent { conn: ConnId, event: ProviderEvent },
+    /// Purge any undelivered `context` events for `session` from Provider `conn`'s queue
+    /// before subsequent `target_updated` delivery (RFC §3.5, §6.3).
+    PurgeProviderContext { conn: ConnId, session: String },
+    /// Flush pending outbound frames and close `conn`, optionally after writing `disconnected`.
+    CloseConnection {
+        conn: ConnId,
+        reason: Option<DisconnectedEvent>,
+    },
+}
+
+#[derive(Debug, Clone)]
+enum PeerHandshake {
+    Consumer {
+        #[allow(dead_code)]
+        minor: u32,
+        application: ApplicationInfo,
+        features: Vec<String>,
+    },
+    Provider {
+        #[allow(dead_code)]
+        minor: u32,
+        name: String,
+        features: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct Peer {
+    role: Role,
+    identity: PeerIdentity,
+    hello_deadline: Option<Instant>,
+    handshake: Option<PeerHandshake>,
+    in_flight_ids: HashSet<u32>,
+}
+
+impl Peer {
+    fn consumer_info(&self) -> Option<(&ApplicationInfo, &[String])> {
+        match &self.handshake {
+            Some(PeerHandshake::Consumer {
+                application,
+                features,
+                ..
+            }) => Some((application, features)),
+            _ => None,
+        }
+    }
+
+    fn provider_info(&self) -> Option<(&str, &[String])> {
+        match &self.handshake {
+            Some(PeerHandshake::Provider { name, features, .. }) => Some((name, features)),
+            _ => None,
+        }
+    }
+
+    fn has_feature(&self, feature: &str) -> bool {
+        match &self.handshake {
+            Some(PeerHandshake::Consumer { features, .. })
+            | Some(PeerHandshake::Provider { features, .. }) => {
+                features.iter().any(|f| f == feature)
+            }
+            None => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FocusState {
+    instance: AppInstanceId,
+    window: Option<String>,
+    #[allow(dead_code)]
+    epoch: u64,
+    acquired_at: Instant,
+    query_used: bool,
+    failed_claims: u32,
+    /// Consumer connections that received `{ "active": true }` for a specific session
+    /// during this focus stay and must receive one-shot `active_cleared` if it leaves `Capturing`.
+    active_watchers: HashMap<ConnId, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecyclePhase {
+    Starting,
+    Capturing,
     Processing,
     Delivering,
 }
+
+#[derive(Debug, Clone)]
+struct PendingEnd {
+    consumer_cmd_id: u32,
+    request_id: u64,
+    deadline: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct Session {
+    id: String,
+    provider: ConnId,
+    provider_name: String,
+    provider_features: Vec<String>,
+    phase: LifecyclePhase,
+    target: Option<ConnId>,
+    start_consumer_cmd_id: Option<u32>,
+    start_deadline: Option<Instant>,
+    pending_offers: Vec<ConnId>,
+    offer_deadline: Option<Instant>,
+    pending_transcript: Option<Transcript>,
+    delivery_deadline: Option<Instant>,
+    status: SessionStatus,
+    latest_transcript: Option<LiveTranscript>,
+    pending_end: Option<PendingEnd>,
+    last_request_id: u64,
+    last_activity: Instant,
+    vis_last_sent: Option<Instant>,
+    vis_pending: Option<VisualizationFrame>,
+    vis_flush_at: Option<Instant>,
+}
+
+impl Session {
+    fn is_capturing_slot(&self) -> bool {
+        matches!(
+            self.phase,
+            LifecyclePhase::Starting | LifecyclePhase::Capturing
+        )
+    }
+
+    fn watchdog_armed(&self) -> bool {
+        matches!(
+            self.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        )
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Option<Instant>| {
+            if let Some(t) = t {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
+        };
+
+        consider(self.start_deadline);
+        consider(self.offer_deadline);
+        consider(self.delivery_deadline);
+        consider(self.pending_end.as_ref().map(|pe| pe.deadline));
+        if self.watchdog_armed() {
+            if !self.status.stalled {
+                consider(Some(self.last_activity + STALL_TIMEOUT));
+            }
+            consider(Some(self.last_activity + PROVIDER_TIMEOUT));
+        }
+        if self.phase == LifecyclePhase::Capturing {
+            consider(self.vis_flush_at);
+        }
+        earliest
+    }
+}
+
+/// Complete DDP 0.1 Broker state machine.
 #[derive(Default)]
 pub struct Core {
-    peers: HashMap<Id, Role>,
-    client_order: Vec<Id>,
-    focus: Option<(Id, u32)>,
-    epoch: u32,
-    observed: Option<(u32, String)>,
-    observed_epoch: u32,
-    sessions: HashMap<Id, Session>,
-    pub events: Vec<(Id, Event)>,
+    peers: HashMap<ConnId, Peer>,
+    consumer_order: Vec<ConnId>,
+    provider_order: Vec<ConnId>,
+    pid_groups: HashMap<u32, AppInstanceId>,
+    focus: Option<FocusState>,
+    focus_epoch: u64,
+    sessions: HashMap<String, Session>,
+    next_session_seq: u64,
+    pub policy: BrokerPolicy,
+    pub actions: Vec<CoreAction>,
 }
-fn invalid(message: &str) -> ApiError {
-    ApiError::new("invalid_state", message)
-}
+
 impl Core {
-    pub fn initialize_focus(&mut self, pid: u32, window: String) {
-        if self.epoch == 0 {
-            self.observe_activation(pid, window);
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Take all accumulated outbound actions in exact chronological order.
+    pub fn drain_actions(&mut self) -> Vec<CoreAction> {
+        std::mem::take(&mut self.actions)
+    }
+
+    /// Register a newly accepted (pre-`hello`) peer connection with its kernel-verified identity.
+    pub fn connect(&mut self, conn: ConnId, role: Role, mut identity: PeerIdentity, now: Instant) {
+        if let Some(grouped) = self.pid_groups.get(&identity.pid) {
+            identity.app_instance = grouped.clone();
+        }
+        self.peers.insert(
+            conn,
+            Peer {
+                role,
+                identity,
+                hello_deadline: Some(now + HELLO_TIMEOUT),
+                handshake: None,
+                in_flight_ids: HashSet::new(),
+            },
+        );
+    }
+
+    /// Map a set of OS PIDs into one explicit Application Instance (used by test control hooks).
+    pub fn group_pids(&mut self, app: String, pids: &[u32]) {
+        let group = AppInstanceId::Group(app);
+        for &pid in pids {
+            self.pid_groups.insert(pid, group.clone());
+        }
+        for peer in self.peers.values_mut() {
+            if pids.contains(&peer.identity.pid) {
+                peer.identity.app_instance = group.clone();
+            }
+        }
+        if let Some(focus) = &mut self.focus {
+            if let AppInstanceId::Pid(p) = focus.instance {
+                if pids.contains(&p) {
+                    focus.instance = group;
+                }
+            }
         }
     }
-    pub fn disconnect(&mut self, peer: &str) {
-        self.peers.remove(peer);
-        self.client_order.retain(|id| id != peer);
-        if self.focus.as_ref().is_some_and(|(id, _)| id == peer) {
+
+    /// Resolve the effective `AppInstanceId` for `pid`, preferring explicit groups, then
+    /// connected peers, then `fallback`.
+    pub fn resolve_focus_instance(&self, pid: u32, fallback: AppInstanceId) -> AppInstanceId {
+        if let Some(group) = self.pid_groups.get(&pid) {
+            return group.clone();
+        }
+        if let Some(peer) = self.peers.values().find(|p| p.identity.pid == pid) {
+            return peer.identity.app_instance.clone();
+        }
+        fallback
+    }
+
+    /// Resolve the effective `AppInstanceId` for `pid`, defaulting to `AppInstanceId::Pid(pid)`.
+    pub fn instance_for_pid(&self, pid: u32) -> AppInstanceId {
+        self.resolve_focus_instance(pid, AppInstanceId::Pid(pid))
+    }
+
+    /// Record initial OS focus observed at startup if no focus event has occurred yet.
+    pub fn initialize_focus(&mut self, instance: AppInstanceId, window: String, now: Instant) {
+        if self.focus_epoch == 0 {
+            self.observe_activation(instance, window, now);
+        }
+    }
+
+    /// Observe focus activation of `instance` / `window`.
+    ///
+    /// Moving focus to a DIFFERENT `AppInstanceId` is a genuine focus acquisition that bumps
+    /// `focus_epoch`, cancels any prior `active_cleared` subscriptions silently, and resets
+    /// `query_active` and failed-`claim` anti-probing budgets. Activating another window inside
+    /// the SAME already-focused `AppInstanceId` leaves budgets and subscriptions untouched (RFC §6.3).
+    pub fn observe_activation(&mut self, instance: AppInstanceId, window: String, now: Instant) {
+        if let Some(focus) = &mut self.focus {
+            if focus.instance == instance {
+                focus.window = Some(window);
+                return;
+            }
+        }
+        self.focus_epoch = self.focus_epoch.wrapping_add(1).max(1);
+        self.focus = Some(FocusState {
+            instance,
+            window: Some(window),
+            epoch: self.focus_epoch,
+            acquired_at: now,
+            query_used: false,
+            failed_claims: 0,
+            active_watchers: HashMap::new(),
+        });
+    }
+
+    /// Observe an internal window switch inside an already-focused Application Instance.
+    pub fn observe_internal_switch(
+        &mut self,
+        instance: AppInstanceId,
+        window: String,
+        now: Instant,
+    ) {
+        self.observe_activation(instance, window, now);
+    }
+
+    /// Observe OS window deactivation; ignores stale deactivations for non-current windows.
+    pub fn observe_deactivation(&mut self, instance: &AppInstanceId, window: &str) {
+        if self
+            .focus
+            .as_ref()
+            .is_some_and(|f| &f.instance == instance && f.window.as_deref() == Some(window))
+        {
             self.focus = None;
         }
-        let sessions: Vec<_> = self
-            .sessions
-            .iter()
-            .filter(|(_, s)| s.provider == peer || s.target.as_deref() == Some(peer))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in sessions {
-            self.cancel(&id, "peer disconnected");
-        }
     }
-    pub fn observe_activation(&mut self, pid: u32, window: String) {
-        self.epoch = self.epoch.wrapping_add(1);
-        self.observed = Some((pid, window));
+
+    /// Move focus to a non-Consumer surface, silently cancelling any `active_cleared` watchers.
+    pub fn clear_focus(&mut self) {
         self.focus = None;
-        if let Some(id) = self
-            .client_order
-            .iter()
-            .rev()
-            .find(
-                |id| matches!(self.peers.get(*id),Some(Role::Client(a, _)) if a.process_id == pid),
-            )
-            .cloned()
-        {
-            self.activate(&id);
+    }
+
+    /// Policy helpers (also exposed to the opt-in test control socket).
+    pub fn policy_reset(&mut self) {
+        self.policy = BrokerPolicy::default();
+    }
+
+    pub fn policy_deny_op(&mut self, role: Option<Role>, target_op: String, pid: Option<u32>) {
+        self.policy.denied_ops.push((role, target_op, pid));
+    }
+
+    pub fn policy_deny_feature(&mut self, feature: String) {
+        self.policy.denied_features.insert(feature);
+    }
+
+    pub fn policy_omit_target(&mut self, omit: bool) {
+        self.policy.omit_target = omit;
+    }
+
+    pub fn policy_reject_end(&mut self, reject: bool) {
+        self.policy.policy_reject_end = reject;
+    }
+
+    pub fn policy_set_max_sessions(&mut self, value: usize) {
+        self.policy.max_sessions = value;
+    }
+
+    pub fn policy_set_max_conns(&mut self, value: usize) {
+        self.policy.max_conns = value;
+    }
+
+    /// Initiate a Broker-triggered dictation (`start_session(captured: false, features: [])`, RFC §7.2).
+    pub fn trigger_start(&mut self, now: Instant) -> Result<String, ApiError> {
+        if self.sessions.len() >= self.policy.max_sessions {
+            return Err(ApiError::new(
+                error_codes::LIMIT_EXCEEDED,
+                "concurrent session limit reached",
+            ));
         }
-        self.observed_epoch = self.epoch;
-    }
-    pub fn observe_deactivation(&mut self, pid: u32, window: &str) {
-        if self
-            .observed
-            .as_ref()
-            .is_some_and(|(p, w)| *p == pid && w == window)
-        {
-            self.observed = None;
-            if self.observed_epoch == self.epoch {
-                self.focus = None;
-            }
+        if self.sessions.values().any(Session::is_capturing_slot) {
+            return Err(ApiError::new(
+                error_codes::OTHER_DICTATION_ACTIVE,
+                "another dictation session is currently starting or capturing",
+            ));
         }
+        let Some((provider_id, provider_name, provider_features)) = self.select_provider() else {
+            return Err(ApiError::new(
+                error_codes::PROVIDER_UNAVAILABLE,
+                "no provider connected",
+            ));
+        };
+
+        let session_id = self.alloc_session_id();
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                id: session_id.clone(),
+                provider: provider_id.clone(),
+                provider_name,
+                provider_features,
+                phase: LifecyclePhase::Starting,
+                target: None,
+                start_consumer_cmd_id: None,
+                start_deadline: Some(now + START_TIMEOUT),
+                pending_offers: Vec::new(),
+                offer_deadline: None,
+                pending_transcript: None,
+                delivery_deadline: None,
+                status: SessionStatus::initial_capturing(),
+                latest_transcript: None,
+                pending_end: None,
+                last_request_id: 0,
+                last_activity: now,
+                vis_last_sent: None,
+                vis_pending: None,
+                vis_flush_at: None,
+            },
+        );
+        self.emit_provider(
+            &provider_id,
+            ProviderEvent::StartSession {
+                session: session_id.clone(),
+                captured: false,
+                target: None,
+                context: None,
+                features: Vec::new(),
+            },
+        );
+        Ok(session_id)
     }
-    fn activate(&mut self, id: &str) -> u32 {
-        self.client_order.retain(|peer| peer != id);
-        self.client_order.push(id.into());
-        self.epoch = self.epoch.wrapping_add(1);
-        self.focus = Some((id.into(), self.epoch));
-        self.epoch
-    }
-    fn emit(&mut self, id: &str, event: Event) {
-        self.events.push((id.into(), event));
-    }
-    fn cancel(&mut self, id: &str, reason: &str) {
-        if let Some(s) = self.sessions.remove(id) {
-            let event = Event::Cancelled {
-                session: id.into(),
-                reason: reason.into(),
-            };
-            self.emit(&s.provider, event.clone());
-            if let Some(target) = s.target {
-                self.emit(&target, event);
-            }
-        }
-    }
+
+    /// Return the earliest deadline across all un-hello'd peers and active sessions, or `None`
+    /// when idle (allowing the expiry thread to block indefinitely with zero idle wakeups).
     pub fn next_deadline(&self) -> Option<Instant> {
-        self.sessions.values().map(|s| s.deadline).min()
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Option<Instant>| {
+            if let Some(t) = t {
+                earliest = Some(match earliest {
+                    Some(cur) => cur.min(t),
+                    None => t,
+                });
+            }
+        };
+
+        for peer in self.peers.values() {
+            consider(peer.hello_deadline);
+        }
+        for session in self.sessions.values() {
+            consider(session.next_deadline());
+        }
+        earliest
     }
-    pub fn expire(&mut self) {
-        self.expire_at(Instant::now());
-    }
+
+    /// Process all expired deadlines as of `now`.
     pub fn expire_at(&mut self, now: Instant) {
-        let expired: Vec<_> = self
-            .sessions
+        // 1. HELLO_TIMEOUT on un-hello'd peers (RFC §4.1).
+        let expired_hellos: Vec<ConnId> = self
+            .peers
             .iter()
-            .filter(|(_, s)| s.deadline <= now)
+            .filter(|(_, p)| p.hello_deadline.is_some_and(|d| d <= now))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in expired {
-            if self.sessions[&id].phase == Phase::Offered {
-                let s = self.sessions.get_mut(&id).unwrap();
-                let target = s.target.take();
-                s.phase = Phase::Recording;
-                s.audio = AudioFeatures::default();
-                s.deadline = now + Duration::from_secs(300);
-                let provider = s.provider.clone();
-                if let Some(target) = target {
-                    self.emit(
+        for conn in expired_hellos {
+            self.actions.push(CoreAction::CloseConnection {
+                conn: conn.clone(),
+                reason: None,
+            });
+            self.disconnect(&conn, now);
+        }
+
+        // Collect session IDs in deterministic order before mutating.
+        let mut session_ids: Vec<String> = self.sessions.keys().cloned().collect();
+        session_ids.sort();
+
+        for sid in session_ids {
+            let Some(session) = self.sessions.get(&sid) else {
+                continue;
+            };
+
+            // 2. START_TIMEOUT (5 s, RFC §6.2, §7.2).
+            if session.start_deadline.is_some_and(|d| d <= now) {
+                let s = self.sessions.remove(&sid).unwrap();
+                self.emit_provider(
+                    &s.provider,
+                    ProviderEvent::Ended {
+                        session: sid.clone(),
+                        code: ended_codes::TIMEOUT.into(),
+                        message: Some("start_session timed out".into()),
+                    },
+                );
+                if let (Some(target), Some(cmd_id)) = (s.target, s.start_consumer_cmd_id) {
+                    self.reply_error(
                         &target,
-                        Event::Cancelled {
-                            session: id.clone(),
-                            reason: "offer timed out".into(),
-                        },
+                        cmd_id,
+                        ApiError::new(
+                            error_codes::PROVIDER_UNAVAILABLE,
+                            "provider did not confirm start_session before START_TIMEOUT",
+                        ),
                     );
                 }
-                self.emit(
-                    &provider,
-                    Event::Ready {
-                        session: id,
-                        application: None,
-                        audio: AudioFeatures::default(),
-                    },
-                );
-            } else {
-                self.cancel(&id, "session timed out");
+                continue;
             }
-        }
-    }
-    pub fn request(&mut self, peer: &str, request: Request) -> Result<Reply, ApiError> {
-        match request {
-            Request::RegisterClient {
-                application,
-                processing,
-            } => {
-                if self.peers.contains_key(peer) {
-                    return Err(invalid("already registered"));
+
+            // 3. PROVIDER_TIMEOUT (30 s, RFC §5.4.3) — check BEFORE STALL_TIMEOUT / END_INTENT_TIMEOUT.
+            if session.watchdog_armed() && session.last_activity + PROVIDER_TIMEOUT <= now {
+                let s = self.sessions.remove(&sid).unwrap();
+                if s.phase == LifecyclePhase::Capturing {
+                    self.notify_active_cleared(&sid, None);
                 }
-                if application.id.is_empty()
-                    || application.name.is_empty()
-                    || application
-                        .icon
-                        .as_ref()
-                        .is_some_and(|x| x.len() > MAX_ICON_BYTES)
-                {
-                    return Err(invalid("invalid application metadata"));
-                }
-                let pid = application.process_id;
-                self.peers
-                    .insert(peer.into(), Role::Client(application, processing));
-                self.client_order.push(peer.into());
-                if self.focus.is_none()
-                    && self.observed_epoch == self.epoch
-                    && self.observed.as_ref().is_some_and(|(p, _)| *p == pid)
-                {
-                    self.activate(peer);
-                    self.observed_epoch = self.epoch;
-                }
-                Ok(Reply::Registered {
-                    connection: peer.into(),
-                })
-            }
-            Request::RegisterProvider { name } => {
-                if self.peers.contains_key(peer) || name.is_empty() {
-                    return Err(invalid("invalid provider registration"));
-                }
-                self.peers.insert(peer.into(), Role::Provider(name));
-                Ok(Reply::Registered {
-                    connection: peer.into(),
-                })
-            }
-            Request::Activate => {
-                if !matches!(self.peers.get(peer), Some(Role::Client(..))) {
-                    return Err(invalid("client required"));
-                }
-                Ok(Reply::Activated {
-                    activation: self.activate(peer),
-                })
-            }
-            Request::Deactivate { activation } => {
-                if self
-                    .focus
-                    .as_ref()
-                    .is_some_and(|(id, epoch)| id == peer && *epoch == activation)
-                {
-                    self.focus = None;
-                }
-                Ok(Reply::Ok)
-            }
-            Request::Begin { audio } => {
-                let Some(Role::Provider(name)) = self.peers.get(peer).cloned() else {
-                    return Err(invalid("provider required"));
-                };
-                if self
-                    .sessions
-                    .values()
-                    .filter(|s| s.provider == peer)
-                    .count()
-                    >= 8
-                {
-                    return Err(invalid("session limit reached"));
-                }
-                let id = uuid::Uuid::new_v4().to_string();
-                let target = self.focus.as_ref().map(|(id, _)| id.clone());
-                let offered = target.is_some();
-                self.sessions.insert(
-                    id.clone(),
-                    Session {
-                        provider: peer.into(),
-                        target: target.clone(),
-                        audio: if offered {
-                            audio
-                        } else {
-                            AudioFeatures::default()
-                        },
-                        phase: if offered {
-                            Phase::Offered
-                        } else {
-                            Phase::Recording
-                        },
-                        deadline: Instant::now()
-                            + Duration::from_secs(if offered { 5 } else { 300 }),
-                    },
-                );
-                if let Some(target) = target {
-                    self.emit(
-                        &target,
-                        Event::Offer {
-                            session: id.clone(),
-                            provider: name,
-                            audio,
+                if let Some(target) = &s.target {
+                    if let Some(pe) = &s.pending_end {
+                        self.reply_error(
+                            target,
+                            pe.consumer_cmd_id,
+                            ApiError::new(
+                                error_codes::INVALID_STATE,
+                                "session terminated due to provider timeout",
+                            ),
+                        );
+                    }
+                    self.emit_consumer(
+                        target,
+                        ConsumerEvent::Ended {
+                            session: sid.clone(),
+                            code: ended_codes::TIMEOUT.into(),
+                            message: Some("provider timed out".into()),
                         },
                     );
                 } else {
-                    self.emit(
-                        peer,
-                        Event::Ready {
-                            session: id.clone(),
-                            application: None,
-                            audio: AudioFeatures::default(),
+                    for offered in &s.pending_offers {
+                        self.emit_consumer(
+                            offered,
+                            ConsumerEvent::Ended {
+                                session: sid.clone(),
+                                code: ended_codes::TIMEOUT.into(),
+                                message: Some("provider timed out".into()),
+                            },
+                        );
+                    }
+                }
+                self.emit_provider(
+                    &s.provider,
+                    ProviderEvent::Ended {
+                        session: sid,
+                        code: ended_codes::TIMEOUT.into(),
+                        message: Some("provider timed out".into()),
+                    },
+                );
+                continue;
+            }
+
+            // 4. DELIVERY_TIMEOUT (10 s, RFC §6.4, §7.4).
+            if session.delivery_deadline.is_some_and(|d| d <= now) {
+                let s = self.sessions.remove(&sid).unwrap();
+                if let Some(target) = &s.target {
+                    self.emit_consumer(
+                        target,
+                        ConsumerEvent::Ended {
+                            session: sid.clone(),
+                            code: ended_codes::TIMEOUT.into(),
+                            message: Some("delivery acknowledgement timed out".into()),
                         },
                     );
                 }
-                Ok(Reply::Started { session: id })
-            }
-            Request::Respond {
-                session,
-                accept,
-                audio,
-            } => {
-                let s = self
-                    .sessions
-                    .get_mut(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.target.as_deref() != Some(peer) || s.phase != Phase::Offered {
-                    return Err(invalid("not the offered client"));
+                if self.peers.contains_key(&s.provider) {
+                    self.emit_provider(
+                        &s.provider,
+                        ProviderEvent::Finished {
+                            session: sid,
+                            applied: false,
+                            message: Some("delivery timed out".into()),
+                        },
+                    );
                 }
-                let application = if accept {
-                    match self.peers.get(peer) {
-                        Some(Role::Client(a, _)) => Some(a.clone()),
-                        _ => None,
+                continue;
+            }
+
+            // 5. OFFER_TIMEOUT (5 s, RFC §6.2).
+            if session.offer_deadline.is_some_and(|d| d <= now) {
+                let s = self.sessions.get_mut(&sid).unwrap();
+                let expired_offers = std::mem::take(&mut s.pending_offers);
+                s.offer_deadline = None;
+                let phase = s.phase;
+                let provider = s.provider.clone();
+                for offered in expired_offers {
+                    self.emit_consumer(
+                        &offered,
+                        ConsumerEvent::Ended {
+                            session: sid.clone(),
+                            code: ended_codes::OFFER_EXPIRED.into(),
+                            message: Some("offer timed out".into()),
+                        },
+                    );
+                }
+                if phase == LifecyclePhase::Delivering {
+                    self.sessions.remove(&sid);
+                    if self.peers.contains_key(&provider) {
+                        self.emit_provider(
+                            &provider,
+                            ProviderEvent::Finished {
+                                session: sid,
+                                applied: false,
+                                message: Some("offer timed out".into()),
+                            },
+                        );
+                    }
+                    continue;
+                } else if self.peers.contains_key(&provider) {
+                    self.emit_provider(
+                        &provider,
+                        ProviderEvent::TargetUpdated {
+                            session: sid.clone(),
+                            captured: false,
+                            target: None,
+                            context: None,
+                            features: Vec::new(),
+                        },
+                    );
+                }
+            }
+
+            // 6. END_INTENT_TIMEOUT (5 s, RFC §6.4).
+            if self
+                .sessions
+                .get(&sid)
+                .and_then(|s| s.pending_end.as_ref())
+                .is_some_and(|pe| pe.deadline <= now)
+            {
+                let s = self.sessions.get_mut(&sid).unwrap();
+                let pe = s.pending_end.take().unwrap();
+                let target = s.target.clone();
+                if let Some(target) = target {
+                    self.reply_ok(
+                        &target,
+                        pe.consumer_cmd_id,
+                        &EndReply {
+                            accepted: false,
+                            code: Some(end_reject_codes::TIMEOUT.into()),
+                            message: Some("end confirmation timed out".into()),
+                        },
+                    );
+                }
+            }
+
+            // 7. STALL_TIMEOUT (1 s, RFC §5.4.3).
+            if self
+                .sessions
+                .get(&sid)
+                .is_some_and(|s| s.watchdog_armed() && !s.status.stalled && s.last_activity + STALL_TIMEOUT <= now)
+            {
+                let s = self.sessions.get_mut(&sid).unwrap();
+                s.status.stalled = true;
+                let status = s.status.clone();
+                let target = s.target.clone();
+                if let Some(target) = target {
+                    self.emit_consumer(
+                        &target,
+                        ConsumerEvent::Status {
+                            session: sid.clone(),
+                            status,
+                        },
+                    );
+                }
+            }
+
+            // 8. Coalesced visualization throttle flush (`<= 30 Hz`, RFC §5.4.1).
+            if self.sessions.get(&sid).is_some_and(|s| {
+                s.phase == LifecyclePhase::Capturing && s.vis_flush_at.is_some_and(|t| t <= now)
+            }) {
+                let s = self.sessions.get_mut(&sid).unwrap();
+                s.vis_flush_at = None;
+                let frame = s.vis_pending.take();
+                let target = s.target.clone();
+                if let (Some(frame), Some(target)) = (frame, target) {
+                    s.vis_last_sent = Some(now);
+                    if self.peer_has_feature(&target, FEATURE_VISUALIZATION) {
+                        self.emit_consumer(
+                            &target,
+                            ConsumerEvent::Visualization {
+                                session: sid,
+                                frame,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle peer disconnection per the full 4-phase disconnect matrix (RFC §5.2).
+    pub fn disconnect(&mut self, conn: &str, _now: Instant) {
+        self.peers.remove(conn);
+        self.consumer_order.retain(|id| id != conn);
+        self.provider_order.retain(|id| id != conn);
+        if let Some(focus) = &mut self.focus {
+            focus.active_watchers.remove(conn);
+        }
+
+        let mut affected: Vec<String> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| {
+                s.provider == conn
+                    || s.target.as_deref() == Some(conn)
+                    || s.pending_offers.iter().any(|c| c == conn)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        affected.sort();
+
+        for sid in affected {
+            let Some(session) = self.sessions.get(&sid) else {
+                continue;
+            };
+            let is_provider = session.provider == conn;
+            let is_target = session.target.as_deref() == Some(conn);
+            let is_offered = session.pending_offers.iter().any(|c| c == conn);
+            let phase = session.phase;
+
+            if is_provider {
+                match phase {
+                    LifecyclePhase::Starting => {
+                        let s = self.sessions.remove(&sid).unwrap();
+                        if let (Some(target), Some(cmd_id)) = (s.target, s.start_consumer_cmd_id) {
+                            self.reply_error(
+                                &target,
+                                cmd_id,
+                                ApiError::new(
+                                    error_codes::PROVIDER_UNAVAILABLE,
+                                    "provider disconnected while starting session",
+                                ),
+                            );
+                        }
+                    }
+                    LifecyclePhase::Capturing | LifecyclePhase::Processing => {
+                        let s = self.sessions.remove(&sid).unwrap();
+                        if phase == LifecyclePhase::Capturing {
+                            self.notify_active_cleared(&sid, None);
+                        }
+                        if let Some(target) = &s.target {
+                            if let Some(pe) = &s.pending_end {
+                                self.reply_error(
+                                    target,
+                                    pe.consumer_cmd_id,
+                                    ApiError::new(
+                                        error_codes::INVALID_STATE,
+                                        "provider disconnected",
+                                    ),
+                                );
+                            }
+                            self.emit_consumer(
+                                target,
+                                ConsumerEvent::Ended {
+                                    session: sid,
+                                    code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                    message: None,
+                                },
+                            );
+                        } else {
+                            for offered in &s.pending_offers {
+                                self.emit_consumer(
+                                    offered,
+                                    ConsumerEvent::Ended {
+                                        session: sid.clone(),
+                                        code: ended_codes::PROVIDER_DISCONNECTED.into(),
+                                        message: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    LifecyclePhase::Delivering => {
+                        // RFC §5.2: Keep session in Delivering until offer/delivery resolves
+                        // because the Broker already holds the final transcript.
+                    }
+                }
+            } else if is_target {
+                let s = self.sessions.remove(&sid).unwrap();
+                match phase {
+                    LifecyclePhase::Starting
+                    | LifecyclePhase::Capturing
+                    | LifecyclePhase::Processing => {
+                        if phase == LifecyclePhase::Capturing {
+                            self.notify_active_cleared(&sid, None);
+                        }
+                        if self.peers.contains_key(&s.provider) {
+                            self.emit_provider(
+                                &s.provider,
+                                ProviderEvent::Ended {
+                                    session: sid,
+                                    code: ended_codes::CONSUMER_DISCONNECTED.into(),
+                                    message: None,
+                                },
+                            );
+                        }
+                    }
+                    LifecyclePhase::Delivering => {
+                        if self.peers.contains_key(&s.provider) {
+                            self.emit_provider(
+                                &s.provider,
+                                ProviderEvent::Finished {
+                                    session: sid,
+                                    applied: false,
+                                    message: Some("consumer disconnected".into()),
+                                },
+                            );
+                        }
+                    }
+                }
+            } else if is_offered {
+                let s = self.sessions.get_mut(&sid).unwrap();
+                s.pending_offers.retain(|c| c != conn);
+                if s.pending_offers.is_empty() && s.target.is_none() {
+                    s.offer_deadline = None;
+                    let provider = s.provider.clone();
+                    if phase == LifecyclePhase::Delivering {
+                        self.sessions.remove(&sid);
+                        if self.peers.contains_key(&provider) {
+                            self.emit_provider(
+                                &provider,
+                                ProviderEvent::Finished {
+                                    session: sid,
+                                    applied: false,
+                                    message: Some("offered consumer disconnected".into()),
+                                },
+                            );
+                        }
+                    } else if self.peers.contains_key(&provider) {
+                        self.emit_provider(
+                            &provider,
+                            ProviderEvent::TargetUpdated {
+                                session: sid,
+                                captured: false,
+                                target: None,
+                                context: None,
+                                features: Vec::new(),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Process one structurally valid peer command envelope `{ id, op, ... }`.
+    pub fn handle_raw_command(&mut self, conn: &str, cmd: RawCommand, now: Instant) {
+        let Some(peer) = self.peers.get_mut(conn) else {
+            return;
+        };
+
+        // RFC §3.5: Duplicate in-flight command `id` is a protocol error and closes connection.
+        if !peer.in_flight_ids.insert(cmd.id) {
+            self.actions.push(CoreAction::CloseConnection {
+                conn: conn.to_string(),
+                reason: Some(DisconnectedEvent {
+                    code: disconnected_codes::PROTOCOL_ERROR.into(),
+                    message: Some("duplicate in-flight command id".into()),
+                }),
+            });
+            self.disconnect(conn, now);
+            return;
+        }
+
+        let role = peer.role;
+        let handshook = peer.handshake.is_some();
+
+        if !handshook {
+            self.handle_pre_hello(conn, role, cmd, now);
+            return;
+        }
+
+        // RFC §4.1: Duplicate hello after success MUST fail invalid_state BEFORE inspecting payload.
+        if cmd.op == "hello" {
+            self.reply_error(
+                conn,
+                cmd.id,
+                ApiError::new(error_codes::INVALID_STATE, "hello handshake already completed"),
+            );
+            return;
+        }
+
+        match role {
+            Role::Consumer => match cmd.parse_consumer_request() {
+                Ok(req) => self.handle_consumer_request(conn, cmd.id, req, now),
+                Err(err) => self.reply_error(conn, cmd.id, err.into_api_error()),
+            },
+            Role::Provider => match cmd.parse_provider_request() {
+                Ok(req) => self.handle_provider_request(conn, cmd.id, req, now),
+                Err(err) => self.reply_error(conn, cmd.id, err.into_api_error()),
+            },
+        }
+    }
+
+    fn handle_pre_hello(&mut self, conn: &str, role: Role, cmd: RawCommand, now: Instant) {
+        if cmd.op != "hello" {
+            self.reply_error(
+                conn,
+                cmd.id,
+                ApiError::new(
+                    error_codes::NOT_AUTHORIZED,
+                    "hello handshake must complete before sending other commands",
+                ),
+            );
+            return;
+        }
+
+        // RFC §4.1: Inspect hello.major BEFORE applying the 0.1 schema.
+        match cmd.check_hello_major() {
+            HelloMajorCheck::ValidZero => {}
+            HelloMajorCheck::Invalid => {
+                self.reply_error(
+                    conn,
+                    cmd.id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        "hello.major is required and must be a uint32",
+                    ),
+                );
+                return;
+            }
+            HelloMajorCheck::UnsupportedMajor(other) => {
+                self.reply_error(
+                    conn,
+                    cmd.id,
+                    ApiError::new(
+                        error_codes::UNSUPPORTED_VERSION,
+                        format!("unsupported protocol major version {other}; expected {PROTOCOL_MAJOR}"),
+                    ),
+                );
+                self.actions.push(CoreAction::CloseConnection {
+                    conn: conn.to_string(),
+                    reason: None,
+                });
+                self.disconnect(conn, now);
+                return;
+            }
+        }
+
+        let parsed = match role {
+            Role::Consumer => match cmd.parse_consumer_request() {
+                Ok(ConsumerRequest::Hello {
+                    minor,
+                    application,
+                    features,
+                    ..
+                }) => Ok((minor, features, Some(application), None)),
+                Ok(_) => Err(CommandParseError::InvalidArgument("expected hello".into())),
+                Err(e) => Err(e),
+            },
+            Role::Provider => match cmd.parse_provider_request() {
+                Ok(ProviderRequest::Hello {
+                    minor,
+                    name,
+                    features,
+                    ..
+                }) => Ok((minor, features, None, Some(name))),
+                Ok(_) => Err(CommandParseError::InvalidArgument("expected hello".into())),
+                Err(e) => Err(e),
+            },
+        };
+
+        let (peer_minor, peer_features, application, provider_name) = match parsed {
+            Ok(v) => v,
+            Err(err) => {
+                self.reply_error(conn, cmd.id, err.into_api_error());
+                return;
+            }
+        };
+
+        // RFC §4.1: Enforce connection limit; if exceeded on hello, reply limit_exceeded AND close.
+        let authed_for_role = self
+            .peers
+            .values()
+            .filter(|p| p.role == role && p.handshake.is_some())
+            .count();
+        if authed_for_role >= self.policy.max_conns {
+            self.reply_error(
+                conn,
+                cmd.id,
+                ApiError::new(error_codes::LIMIT_EXCEEDED, "connection limit exceeded"),
+            );
+            self.actions.push(CoreAction::CloseConnection {
+                conn: conn.to_string(),
+                reason: None,
+            });
+            self.disconnect(conn, now);
+            return;
+        }
+
+        let effective_minor = PROTOCOL_MINOR.min(peer_minor);
+        let negotiated: Vec<String> = peer_features
+            .into_iter()
+            .filter(|f| {
+                CORE_FEATURES.contains(&f.as_str()) && !self.policy.denied_features.contains(f)
+            })
+            .collect();
+
+        let peer = self.peers.get_mut(conn).unwrap();
+        peer.hello_deadline = None;
+        peer.handshake = Some(match role {
+            Role::Consumer => PeerHandshake::Consumer {
+                minor: effective_minor,
+                application: application.unwrap(),
+                features: negotiated.clone(),
+            },
+            Role::Provider => PeerHandshake::Provider {
+                minor: effective_minor,
+                name: provider_name.unwrap(),
+                features: negotiated.clone(),
+            },
+        });
+        match role {
+            Role::Consumer => self.consumer_order.push(conn.to_string()),
+            Role::Provider => self.provider_order.push(conn.to_string()),
+        }
+
+        self.reply_ok(
+            conn,
+            cmd.id,
+            &HelloReply {
+                major: PROTOCOL_MAJOR,
+                minor: effective_minor,
+                features: negotiated,
+            },
+        );
+    }
+
+    fn handle_consumer_request(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        req: ConsumerRequest,
+        now: Instant,
+    ) {
+        match req {
+            ConsumerRequest::Hello { .. } => {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(error_codes::INVALID_STATE, "hello already completed"),
+                );
+            }
+            ConsumerRequest::Start { context } => self.consumer_start(conn, cmd_id, context, now),
+            ConsumerRequest::Accept { session, context } => {
+                self.consumer_accept(conn, cmd_id, session, context, now);
+            }
+            ConsumerRequest::Decline { session } => self.consumer_decline(conn, cmd_id, session),
+            ConsumerRequest::QueryActive => self.consumer_query_active(conn, cmd_id, now),
+            ConsumerRequest::Claim { context } => self.consumer_claim(conn, cmd_id, context),
+            ConsumerRequest::Context { session, context } => {
+                self.consumer_context(conn, cmd_id, session, context);
+            }
+            ConsumerRequest::End { session } => self.consumer_end(conn, cmd_id, session, now),
+            ConsumerRequest::Ack {
+                session,
+                applied,
+                message,
+            } => self.consumer_ack(conn, cmd_id, session, applied, message),
+            ConsumerRequest::Cancel {
+                session,
+                code,
+                message,
+            } => self.consumer_cancel(conn, cmd_id, session, code, message),
+        }
+    }
+
+    fn consumer_start(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        context: Option<DictationContext>,
+        now: Instant,
+    ) {
+        let Some(peer) = self.peers.get(conn) else {
+            return;
+        };
+        let pid = peer.identity.pid;
+        let caller_instance = peer.identity.app_instance.clone();
+        let (app_info, consumer_features) = match peer.consumer_info() {
+            Some((a, f)) => (a.clone(), f.to_vec()),
+            None => return,
+        };
+
+        // 1. Local policy check.
+        if self.policy.is_op_denied(Role::Consumer, "start", pid) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::NOT_AUTHORIZED, "start disallowed by policy"),
+            );
+            return;
+        }
+
+        // 2. OS focus check BEFORE session state (RFC §6.2, §9.2).
+        if !self.is_instance_focused(&caller_instance) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::NOT_FOCUSED,
+                    "calling application instance does not hold desktop focus",
+                ),
+            );
+            return;
+        }
+
+        // 3. Context feature check.
+        if context.is_some() && !consumer_features.iter().any(|f| f == FEATURE_CONTEXT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "context feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+
+        // 4. Concurrent session limit check.
+        if self.sessions.len() >= self.policy.max_sessions {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::LIMIT_EXCEEDED,
+                    "concurrent session limit reached",
+                ),
+            );
+            return;
+        }
+
+        // 5. Exclusive capture slot check.
+        if let Some(active) = self.sessions.values().find(|s| s.is_capturing_slot()) {
+            let owned_by_caller_instance = active
+                .target
+                .as_deref()
+                .and_then(|t| self.peers.get(t))
+                .is_some_and(|p| p.identity.app_instance == caller_instance);
+            if owned_by_caller_instance {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_STATE,
+                        "this application instance already owns an active capturing session",
+                    ),
+                );
+            } else {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::OTHER_DICTATION_ACTIVE,
+                        "another dictation session is currently capturing",
+                    ),
+                );
+            }
+            return;
+        }
+
+        // 6. Provider availability check.
+        let Some((provider_id, provider_name, provider_features)) = self.select_provider() else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::PROVIDER_UNAVAILABLE, "no provider connected"),
+            );
+            return;
+        };
+
+        let active_features = intersect_features(&provider_features, &consumer_features);
+        let target_meta = if self.policy.omit_target {
+            None
+        } else {
+            Some(app_info)
+        };
+        let forwarded_context = if active_features.iter().any(|f| f == FEATURE_CONTEXT) {
+            context
+        } else {
+            None
+        };
+
+        let session_id = self.alloc_session_id();
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                id: session_id.clone(),
+                provider: provider_id.clone(),
+                provider_name,
+                provider_features,
+                phase: LifecyclePhase::Starting,
+                target: Some(conn.to_string()),
+                start_consumer_cmd_id: Some(cmd_id),
+                start_deadline: Some(now + START_TIMEOUT),
+                pending_offers: Vec::new(),
+                offer_deadline: None,
+                pending_transcript: None,
+                delivery_deadline: None,
+                status: SessionStatus::initial_capturing(),
+                latest_transcript: None,
+                pending_end: None,
+                last_request_id: 0,
+                last_activity: now,
+                vis_last_sent: None,
+                vis_pending: None,
+                vis_flush_at: None,
+            },
+        );
+
+        self.emit_provider(
+            &provider_id,
+            ProviderEvent::StartSession {
+                session: session_id,
+                captured: true,
+                target: target_meta,
+                context: forwarded_context,
+                features: active_features,
+            },
+        );
+    }
+
+    fn consumer_accept(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        context: Option<DictationContext>,
+        now: Instant,
+    ) {
+        let Some((app_info, consumer_features)) = self
+            .peers
+            .get(conn)
+            .and_then(Peer::consumer_info)
+            .map(|(a, f)| (a.clone(), f.to_vec()))
+        else {
+            return;
+        };
+
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() == Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller already owns this session",
+                ),
+            );
+            return;
+        }
+        if !s.pending_offers.iter().any(|c| c == conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session is not offered to caller"),
+            );
+            return;
+        }
+        if context.is_some() && !consumer_features.iter().any(|f| f == FEATURE_CONTEXT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "context feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        let siblings: Vec<ConnId> = s
+            .pending_offers
+            .drain(..)
+            .filter(|c| c != conn)
+            .collect();
+        s.offer_deadline = None;
+        s.target = Some(conn.to_string());
+
+        let active_features = intersect_features(&s.provider_features, &consumer_features);
+        let is_delivering = s.phase == LifecyclePhase::Delivering;
+        let provider_id = s.provider.clone();
+        let provider_name = s.provider_name.clone();
+        let status = s.status.clone();
+        let latest_transcript = if active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT) {
+            s.latest_transcript.clone()
+        } else {
+            None
+        };
+        let buffered_transcript = if is_delivering {
+            s.delivery_deadline = Some(now + DELIVERY_TIMEOUT);
+            s.pending_transcript.take()
+        } else {
+            None
+        };
+
+        let target_meta = if self.policy.omit_target {
+            None
+        } else {
+            Some(app_info)
+        };
+        let forwarded_context =
+            if !is_delivering && active_features.iter().any(|f| f == FEATURE_CONTEXT) {
+                context
+            } else {
+                None
+            };
+
+        for sibling in siblings {
+            self.emit_consumer(
+                &sibling,
+                ConsumerEvent::Ended {
+                    session: session.clone(),
+                    code: ended_codes::OFFER_EXPIRED.into(),
+                    message: Some("accepted by sibling connection".into()),
+                },
+            );
+        }
+
+        if self.peers.contains_key(&provider_id) {
+            self.emit_provider(
+                &provider_id,
+                ProviderEvent::TargetUpdated {
+                    session: session.clone(),
+                    captured: true,
+                    target: target_meta,
+                    context: forwarded_context,
+                    features: active_features.clone(),
+                },
+            );
+        }
+
+        // RFC §3.5 & §6.2: Enqueue accept ok reply BEFORE buffered transcript event.
+        self.reply_ok(
+            conn,
+            cmd_id,
+            &SessionSnapshot {
+                session: session.clone(),
+                provider: provider_name,
+                features: active_features,
+                status,
+                latest_transcript,
+            },
+        );
+
+        if let Some(transcript) = buffered_transcript {
+            self.emit_consumer(
+                conn,
+                ConsumerEvent::Transcript {
+                    session,
+                    transcript,
+                },
+            );
+        }
+    }
+
+    fn consumer_decline(&mut self, conn: &str, cmd_id: u32, session: String) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() == Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "caller already owns this session",
+                ),
+            );
+            return;
+        }
+        if !s.pending_offers.iter().any(|c| c == conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session is not offered to caller"),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.pending_offers.retain(|c| c != conn);
+        let offers_empty = s.pending_offers.is_empty();
+        if offers_empty {
+            s.offer_deadline = None;
+        }
+        let phase = s.phase;
+        let provider = s.provider.clone();
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if offers_empty {
+            if phase == LifecyclePhase::Delivering {
+                self.sessions.remove(&session);
+                if self.peers.contains_key(&provider) {
+                    self.emit_provider(
+                        &provider,
+                        ProviderEvent::Finished {
+                            session,
+                            applied: false,
+                            message: Some("offer declined".into()),
+                        },
+                    );
+                }
+            } else if self.peers.contains_key(&provider) {
+                self.emit_provider(
+                    &provider,
+                    ProviderEvent::TargetUpdated {
+                        session,
+                        captured: false,
+                        target: None,
+                        context: None,
+                        features: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn consumer_query_active(&mut self, conn: &str, cmd_id: u32, now: Instant) {
+        let Some(peer) = self.peers.get(conn) else {
+            return;
+        };
+        let pid = peer.identity.pid;
+        let caller_instance = peer.identity.app_instance.clone();
+
+        if self.policy.is_op_denied(Role::Consumer, "query_active", pid) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::NOT_AUTHORIZED, "query_active disallowed by policy"),
+            );
+            return;
+        }
+
+        let focused = self
+            .focus
+            .as_ref()
+            .is_some_and(|f| f.instance == caller_instance);
+        if !focused {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::NOT_FOCUSED,
+                    "calling application instance does not hold desktop focus",
+                ),
+            );
+            return;
+        }
+
+        let (query_used, within_window) = {
+            let f = self.focus.as_ref().unwrap();
+            (
+                f.query_used,
+                now.saturating_duration_since(f.acquired_at) <= FOCUS_QUERY_WINDOW,
+            )
+        };
+        if query_used || !within_window {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::QUERY_UNAVAILABLE,
+                    "query_active budget spent or FOCUS_QUERY_WINDOW elapsed",
+                ),
+            );
+            return;
+        }
+
+        // Spend query budget unconditionally (RFC §6.3).
+        if let Some(f) = &mut self.focus {
+            f.query_used = true;
+        }
+
+        let external = self.find_external_capturing_session(&caller_instance);
+        if let Some(sid) = external {
+            if let Some(f) = &mut self.focus {
+                f.active_watchers.insert(conn.to_string(), sid);
+            }
+            self.reply_ok(conn, cmd_id, &ActiveStatusReply { active: true });
+        } else {
+            self.reply_ok(conn, cmd_id, &ActiveStatusReply { active: false });
+        }
+    }
+
+    fn consumer_claim(&mut self, conn: &str, cmd_id: u32, context: Option<DictationContext>) {
+        let Some(peer) = self.peers.get(conn) else {
+            return;
+        };
+        let pid = peer.identity.pid;
+        let caller_instance = peer.identity.app_instance.clone();
+        let (app_info, consumer_features) = match peer.consumer_info() {
+            Some((a, f)) => (a.clone(), f.to_vec()),
+            None => return,
+        };
+
+        // Pre-checks that do NOT spend the failed-claim probe budget (RFC §6.3).
+        if self.policy.is_op_denied(Role::Consumer, "claim", pid) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::NOT_AUTHORIZED, "claim disallowed by policy"),
+            );
+            return;
+        }
+        if !self.is_instance_focused(&caller_instance) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::NOT_FOCUSED,
+                    "calling application instance does not hold desktop focus",
+                ),
+            );
+            return;
+        }
+        if context.is_some() && !consumer_features.iter().any(|f| f == FEATURE_CONTEXT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "context feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+
+        if self.focus.as_ref().is_some_and(|f| f.failed_claims >= 1) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::CLAIM_UNAVAILABLE,
+                    "failed-claim probe budget exhausted for this focus stay",
+                ),
+            );
+            return;
+        }
+
+        let Some(sid) = self.find_external_capturing_session(&caller_instance) else {
+            if let Some(f) = &mut self.focus {
+                f.failed_claims = f.failed_claims.saturating_add(1);
+            }
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::CLAIM_UNAVAILABLE,
+                    "no external capturing session available to claim",
+                ),
+            );
+            return;
+        };
+
+        // Suppress active_cleared on the winning claimer (and notify any other watcher).
+        self.notify_active_cleared(&sid, Some(conn));
+
+        let s = self.sessions.get_mut(&sid).unwrap();
+        let old_owner = s.target.replace(conn.to_string()).unwrap();
+        let old_pending_end = s.pending_end.take();
+        s.vis_pending = None;
+        s.vis_flush_at = None;
+
+        let active_features = intersect_features(&s.provider_features, &consumer_features);
+        let provider_id = s.provider.clone();
+        let provider_name = s.provider_name.clone();
+        let status = s.status.clone();
+        let latest_transcript = if active_features.iter().any(|f| f == FEATURE_LIVE_TRANSCRIPT) {
+            s.latest_transcript.clone()
+        } else {
+            None
+        };
+
+        if let Some(pe) = old_pending_end {
+            self.reply_error(
+                &old_owner,
+                pe.consumer_cmd_id,
+                ApiError::new(error_codes::INVALID_STATE, "session transferred"),
+            );
+        }
+        // RFC §6.3: ended(transferred) MUST NOT identify the claimer.
+        self.emit_consumer(
+            &old_owner,
+            ConsumerEvent::Ended {
+                session: sid.clone(),
+                code: ended_codes::TRANSFERRED.into(),
+                message: None,
+            },
+        );
+
+        let target_meta = if self.policy.omit_target {
+            None
+        } else {
+            Some(app_info)
+        };
+        let forwarded_context = if active_features.iter().any(|f| f == FEATURE_CONTEXT) {
+            context
+        } else {
+            None
+        };
+
+        // RFC §3.5 & §6.3: Drop undelivered prior context BEFORE enqueuing target_updated.
+        self.actions.push(CoreAction::PurgeProviderContext {
+            conn: provider_id.clone(),
+            session: sid.clone(),
+        });
+        self.emit_provider(
+            &provider_id,
+            ProviderEvent::TargetUpdated {
+                session: sid.clone(),
+                captured: true,
+                target: target_meta,
+                context: forwarded_context,
+                features: active_features.clone(),
+            },
+        );
+
+        self.reply_ok(
+            conn,
+            cmd_id,
+            &SessionSnapshot {
+                session: sid,
+                provider: provider_name,
+                features: active_features,
+                status,
+                latest_transcript,
+            },
+        );
+    }
+
+    fn consumer_context(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        context: Option<DictationContext>,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() != Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session not owned by caller"),
+            );
+            return;
+        }
+        if !self.peer_has_feature(conn, FEATURE_CONTEXT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "context feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "context is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+
+        let provider_id = s.provider.clone();
+        let forward = s.provider_features.iter().any(|f| f == FEATURE_CONTEXT);
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+        if forward {
+            self.emit_provider(&provider_id, ProviderEvent::Context { session, context });
+        }
+    }
+
+    fn consumer_end(&mut self, conn: &str, cmd_id: u32, session: String, now: Instant) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() != Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session not owned by caller"),
+            );
+            return;
+        }
+
+        let consumer_has = self.peer_has_feature(conn, FEATURE_END_INTENT);
+        let provider_has = s.provider_features.iter().any(|f| f == FEATURE_END_INTENT);
+        if !consumer_has || !provider_has {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "end_intent is not in active session features",
+                ),
+            );
+            return;
+        }
+
+        if s.phase != LifecyclePhase::Capturing || s.pending_end.is_some() {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "end requires Capturing phase with no pending end request",
+                ),
+            );
+            return;
+        }
+
+        // RFC §1.2 & §6.4: Local policy may directly reject Consumer end without forwarding.
+        if self.policy.policy_reject_end {
+            self.reply_ok(
+                conn,
+                cmd_id,
+                &EndReply {
+                    accepted: false,
+                    code: Some(end_reject_codes::POLICY.into()),
+                    message: Some("end rejected by broker policy".into()),
+                },
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.last_request_id += 1;
+        let request_id = s.last_request_id;
+        s.pending_end = Some(PendingEnd {
+            consumer_cmd_id: cmd_id,
+            request_id,
+            deadline: now + END_INTENT_TIMEOUT,
+        });
+        let provider_id = s.provider.clone();
+
+        self.emit_provider(
+            &provider_id,
+            ProviderEvent::EndRequested {
+                session,
+                request_id,
+            },
+        );
+    }
+
+    fn consumer_ack(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        applied: bool,
+        message: Option<String>,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() != Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session not owned by caller"),
+            );
+            return;
+        }
+        if s.phase != LifecyclePhase::Delivering {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "ack is only valid in Delivering phase",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.remove(&session).unwrap();
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+        if self.peers.contains_key(&s.provider) {
+            self.emit_provider(
+                &s.provider,
+                ProviderEvent::Finished {
+                    session,
+                    applied,
+                    message,
+                },
+            );
+        }
+    }
+
+    fn consumer_cancel(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        code: Option<String>,
+        message: Option<String>,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.target.as_deref() != Some(conn) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session not owned by caller"),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "cancel is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.remove(&session).unwrap();
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if let Some(pe) = s.pending_end {
+            self.reply_error(
+                conn,
+                pe.consumer_cmd_id,
+                ApiError::new(error_codes::INVALID_STATE, "session cancelled"),
+            );
+        }
+        if s.phase == LifecyclePhase::Capturing {
+            self.notify_active_cleared(&session, None);
+        }
+        if self.peers.contains_key(&s.provider) {
+            self.emit_provider(
+                &s.provider,
+                ProviderEvent::Ended {
+                    session,
+                    code: code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into()),
+                    message,
+                },
+            );
+        }
+    }
+
+    fn handle_provider_request(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        req: ProviderRequest,
+        now: Instant,
+    ) {
+        match req {
+            ProviderRequest::Hello { .. } => {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(error_codes::INVALID_STATE, "hello already completed"),
+                );
+            }
+            ProviderRequest::Begin => self.provider_begin(conn, cmd_id, now),
+            ProviderRequest::StartResult {
+                session,
+                accepted,
+                message,
+            } => self.provider_start_result(conn, cmd_id, session, accepted, message, now),
+            ProviderRequest::Visualization { session, frame } => {
+                self.provider_visualization(conn, cmd_id, session, frame, now);
+            }
+            ProviderRequest::LiveTranscript {
+                session,
+                transcript,
+            } => self.provider_live_transcript(conn, cmd_id, session, transcript, now),
+            ProviderRequest::Status { session, status } => {
+                self.provider_status(conn, cmd_id, session, status, now);
+            }
+            ProviderRequest::Heartbeat { session } => {
+                self.provider_heartbeat(conn, cmd_id, session, now);
+            }
+            ProviderRequest::ResolveEnd {
+                session,
+                request_id,
+                accepted,
+                code,
+                message,
+            } => {
+                self.provider_resolve_end(
+                    conn, cmd_id, session, request_id, accepted, code, message, now,
+                );
+            }
+            ProviderRequest::Complete {
+                session,
+                transcript,
+            } => self.provider_complete(conn, cmd_id, session, transcript, now),
+            ProviderRequest::Cancel {
+                session,
+                code,
+                message,
+            } => self.provider_cancel(conn, cmd_id, session, code, message),
+        }
+    }
+
+    fn provider_begin(&mut self, conn: &str, cmd_id: u32, now: Instant) {
+        let Some(peer) = self.peers.get(conn) else {
+            return;
+        };
+        let pid = peer.identity.pid;
+        let (provider_name, provider_features) = match peer.provider_info() {
+            Some((n, f)) => (n.to_string(), f.to_vec()),
+            None => return,
+        };
+
+        if self.policy.is_op_denied(Role::Provider, "begin", pid) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::NOT_AUTHORIZED, "begin disallowed by policy"),
+            );
+            return;
+        }
+        if self.sessions.len() >= self.policy.max_sessions {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::LIMIT_EXCEEDED,
+                    "concurrent session limit reached",
+                ),
+            );
+            return;
+        }
+        if let Some(active) = self.sessions.values().find(|s| s.is_capturing_slot()) {
+            if active.provider == conn {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_STATE,
+                        "provider already owns an active starting or capturing session",
+                    ),
+                );
+            } else {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::OTHER_DICTATION_ACTIVE,
+                        "another provider owns an active starting or capturing session",
+                    ),
+                );
+            }
+            return;
+        }
+
+        let session_id = self.alloc_session_id();
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                id: session_id.clone(),
+                provider: conn.to_string(),
+                provider_name,
+                provider_features,
+                phase: LifecyclePhase::Capturing,
+                target: None,
+                start_consumer_cmd_id: None,
+                start_deadline: None,
+                pending_offers: Vec::new(),
+                offer_deadline: None,
+                pending_transcript: None,
+                delivery_deadline: None,
+                status: SessionStatus::initial_capturing(),
+                latest_transcript: None,
+                pending_end: None,
+                last_request_id: 0,
+                last_activity: now,
+                vis_last_sent: None,
+                vis_pending: None,
+                vis_flush_at: None,
+            },
+        );
+
+        // RFC §3.5: Reply ok BEFORE emitting target_updated or offer.
+        self.reply_ok(
+            conn,
+            cmd_id,
+            &BeginReply {
+                session: session_id.clone(),
+            },
+        );
+        self.issue_initial_offers_or_uncaptured(&session_id, now);
+    }
+
+    fn issue_initial_offers_or_uncaptured(&mut self, session_id: &str, now: Instant) {
+        let Some(s) = self.sessions.get(session_id) else {
+            return;
+        };
+        let provider_id = s.provider.clone();
+        let provider_name = s.provider_name.clone();
+        let provider_features = s.provider_features.clone();
+
+        let offered: Vec<(ConnId, Vec<String>)> = match &self.focus {
+            Some(focus) => self
+                .consumer_order
+                .iter()
+                .filter_map(|cid| {
+                    let peer = self.peers.get(cid)?;
+                    if peer.identity.app_instance != focus.instance {
+                        return None;
+                    }
+                    let (_, c_feats) = peer.consumer_info()?;
+                    Some((
+                        cid.clone(),
+                        intersect_features(&provider_features, c_feats),
+                    ))
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+
+        if offered.is_empty() {
+            self.emit_provider(
+                &provider_id,
+                ProviderEvent::TargetUpdated {
+                    session: session_id.to_string(),
+                    captured: false,
+                    target: None,
+                    context: None,
+                    features: Vec::new(),
+                },
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(session_id).unwrap();
+        s.pending_offers = offered.iter().map(|(cid, _)| cid.clone()).collect();
+        s.offer_deadline = Some(now + OFFER_TIMEOUT);
+
+        for (cid, features) in offered {
+            self.emit_consumer(
+                &cid,
+                ConsumerEvent::Offer {
+                    session: session_id.to_string(),
+                    provider: provider_name.clone(),
+                    features,
+                },
+            );
+        }
+    }
+
+    fn provider_start_result(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        accepted: bool,
+        message: Option<String>,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if s.phase != LifecyclePhase::Starting {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "start_result is only valid in Starting phase",
+                ),
+            );
+            return;
+        }
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if !accepted {
+            let s = self.sessions.remove(&session).unwrap();
+            if let (Some(target), Some(c_cmd_id)) = (s.target, s.start_consumer_cmd_id) {
+                self.reply_error(
+                    &target,
+                    c_cmd_id,
+                    ApiError::new(
+                        error_codes::PROVIDER_UNAVAILABLE,
+                        message.unwrap_or_else(|| "provider rejected start_session".into()),
+                    ),
+                );
+            }
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.phase = LifecyclePhase::Capturing;
+        s.start_deadline = None;
+        s.last_activity = now;
+        s.status = SessionStatus::initial_capturing();
+        let target = s.target.clone();
+        let start_cmd = s.start_consumer_cmd_id.take();
+        let provider_name = s.provider_name.clone();
+        let provider_features = s.provider_features.clone();
+        let status = s.status.clone();
+
+        if let (Some(target), Some(c_cmd_id)) = (target, start_cmd) {
+            let consumer_features = self
+                .peers
+                .get(&target)
+                .and_then(Peer::consumer_info)
+                .map(|(_, f)| f.to_vec())
+                .unwrap_or_default();
+            let active_features = intersect_features(&provider_features, &consumer_features);
+            self.reply_ok(
+                &target,
+                c_cmd_id,
+                &SessionSnapshot {
+                    session,
+                    provider: provider_name,
+                    features: active_features,
+                    status,
+                    latest_transcript: None,
+                },
+            );
+        } else {
+            // Broker-triggered start_session(captured: false) -> offer or uncaptured (RFC §7.2).
+            self.issue_initial_offers_or_uncaptured(&session, now);
+        }
+    }
+
+    fn provider_visualization(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        frame: VisualizationFrame,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !self.peer_has_feature(conn, FEATURE_VISUALIZATION) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "visualization feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+        if s.phase != LifecyclePhase::Capturing {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "visualization is only valid during Capturing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.last_activity = now;
+        let cleared_stall = if s.status.stalled {
+            s.status.stalled = false;
+            Some(s.status.clone())
+        } else {
+            None
+        };
+        let target = s.target.clone();
+        let target_has_vis = target
+            .as_deref()
+            .is_some_and(|t| self.peer_has_feature(t, FEATURE_VISUALIZATION));
+
+        let emit_now = if target_has_vis {
+            let s = self.sessions.get_mut(&session).unwrap();
+            match s.vis_last_sent {
+                Some(last) if now.saturating_duration_since(last) < MIN_VIS_INTERVAL => {
+                    s.vis_pending = Some(frame);
+                    s.vis_flush_at = Some(last + MIN_VIS_INTERVAL);
+                    None
+                }
+                _ => {
+                    s.vis_last_sent = Some(now);
+                    s.vis_pending = None;
+                    s.vis_flush_at = None;
+                    Some(frame)
+                }
+            }
+        } else {
+            None
+        };
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if let Some(target) = target {
+            if let Some(status) = cleared_stall {
+                self.emit_consumer(
+                    &target,
+                    ConsumerEvent::Status {
+                        session: session.clone(),
+                        status,
+                    },
+                );
+            }
+            if let Some(frame) = emit_now {
+                self.emit_consumer(&target, ConsumerEvent::Visualization { session, frame });
+            }
+        }
+    }
+
+    fn provider_live_transcript(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        transcript: LiveTranscript,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !self.peer_has_feature(conn, FEATURE_LIVE_TRANSCRIPT) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::UNSUPPORTED_FEATURE,
+                    "live_transcript feature was not negotiated in hello",
+                ),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "live_transcript is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+        if s.latest_transcript
+            .as_ref()
+            .is_some_and(|prev| transcript.revision <= prev.revision)
+        {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "live_transcript revision must strictly increase",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.last_activity = now;
+        let cleared_stall = if s.status.stalled {
+            s.status.stalled = false;
+            Some(s.status.clone())
+        } else {
+            None
+        };
+        s.latest_transcript = Some(transcript.clone());
+        let target = s.target.clone();
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if let Some(target) = target {
+            if let Some(status) = cleared_stall {
+                self.emit_consumer(
+                    &target,
+                    ConsumerEvent::Status {
+                        session: session.clone(),
+                        status,
+                    },
+                );
+            }
+            if self.peer_has_feature(&target, FEATURE_LIVE_TRANSCRIPT) {
+                self.emit_consumer(
+                    &target,
+                    ConsumerEvent::LiveTranscript {
+                        session,
+                        transcript,
+                    },
+                );
+            }
+        }
+    }
+
+    fn provider_status(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        status: dictation_protocol::ProviderStatus,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "status is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+        if s.phase == LifecyclePhase::Processing && status.phase == SessionPhase::Capturing {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "status.phase cannot transition backward from processing to capturing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        let leaving_capturing =
+            s.phase == LifecyclePhase::Capturing && status.phase == SessionPhase::Processing;
+        if leaving_capturing {
+            s.phase = LifecyclePhase::Processing;
+            s.vis_pending = None;
+            s.vis_flush_at = None;
+        }
+        s.last_activity = now;
+        s.status = SessionStatus::from_provider(status, false);
+        let new_status = s.status.clone();
+        let target = s.target.clone();
+        let auto_end = if leaving_capturing {
+            s.pending_end.take()
+        } else {
+            None
+        };
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if leaving_capturing {
+            if let (Some(target_ref), Some(pe)) = (&target, auto_end) {
+                // RFC §6.4: auto-accept reply MUST precede forwarded status event.
+                self.reply_ok(
+                    target_ref,
+                    pe.consumer_cmd_id,
+                    &EndReply {
+                        accepted: true,
+                        code: None,
+                        message: None,
+                    },
+                );
+            }
+            self.notify_active_cleared(&session, None);
+        }
+
+        if let Some(target) = target {
+            self.emit_consumer(
+                &target,
+                ConsumerEvent::Status {
+                    session,
+                    status: new_status,
+                },
+            );
+        }
+    }
+
+    fn provider_heartbeat(&mut self, conn: &str, cmd_id: u32, session: String, now: Instant) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "heartbeat is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        s.last_activity = now;
+        let cleared_stall = if s.status.stalled {
+            s.status.stalled = false;
+            Some(s.status.clone())
+        } else {
+            None
+        };
+        let target = s.target.clone();
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if let (Some(target), Some(status)) = (target, cleared_stall) {
+            self.emit_consumer(&target, ConsumerEvent::Status { session, status });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn provider_resolve_end(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        request_id: u64,
+        accepted: bool,
+        code: Option<String>,
+        message: Option<String>,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+
+        // RFC §7.4: In Starting, fail invalid_state BEFORE checking request_id.
+        if s.phase == LifecyclePhase::Starting {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "resolve_end is invalid in Starting phase",
+                ),
+            );
+            return;
+        }
+
+        // RFC §7.4: Unissued request_id > last_request_id fails invalid_argument.
+        if request_id > s.last_request_id {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_ARGUMENT,
+                    "request_id was never issued for this session",
+                ),
+            );
+            return;
+        }
+
+        let matches_pending = s
+            .pending_end
+            .as_ref()
+            .is_some_and(|pe| pe.request_id == request_id);
+
+        if !matches_pending {
+            // Stale request_id <= last_request_id (RFC §7.4).
+            if s.phase == LifecyclePhase::Capturing && accepted {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_STATE,
+                        "stale resolve_end(accepted: true) rejected while still Capturing",
+                    ),
+                );
+                return;
+            }
+            // Valid stale no-op: accepted: false in Capturing, or any stale resolve_end in Processing/Delivering.
+            let cleared_stall = {
+                let s = self.sessions.get_mut(&session).unwrap();
+                if s.watchdog_armed() {
+                    s.last_activity = now;
+                    if s.status.stalled {
+                        s.status.stalled = false;
+                        s.target.clone().map(|t| (t, s.status.clone()))
+                    } else {
+                        None
                     }
                 } else {
                     None
-                };
-                s.audio = if accept {
-                    s.audio.intersection(audio)
-                } else {
-                    AudioFeatures::default()
-                };
-                if !accept {
-                    s.target = None;
                 }
-                s.phase = Phase::Recording;
-                s.deadline = Instant::now() + Duration::from_secs(300);
-                let (provider, audio) = (s.provider.clone(), s.audio);
-                self.emit(
-                    &provider,
-                    Event::Ready {
-                        session,
-                        application,
-                        audio,
-                    },
-                );
-                Ok(Reply::Ok)
+            };
+            self.reply_ok(conn, cmd_id, &EmptyOk {});
+            if let Some((target, status)) = cleared_stall {
+                self.emit_consumer(&target, ConsumerEvent::Status { session, status });
             }
-            Request::Audio { session, frame } => {
-                let s = self
-                    .sessions
-                    .get(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.provider != peer || s.phase != Phase::Recording {
-                    return Err(invalid("not recording provider"));
-                }
-                let valid = |x: f32| x.is_finite() && (0.0..=1.0).contains(&x);
-                if frame.level.is_some_and(|x| !s.audio.level || !valid(x))
-                    || frame.spectrum.as_ref().is_some_and(|v| {
-                        !s.audio.spectrum || v.len() > 128 || v.iter().any(|x| !valid(*x))
-                    })
-                {
-                    return Err(invalid("invalid or unnegotiated audio frame"));
-                }
-                if let Some(target) = s.target.clone() {
-                    self.emit(&target, Event::Audio { session, frame });
-                }
-                Ok(Reply::Ok)
-            }
-            Request::Processing { session } => {
-                let s = self
-                    .sessions
-                    .get_mut(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.provider != peer || !matches!(s.phase, Phase::Recording | Phase::Processing) {
-                    return Err(invalid("not recording or processing provider"));
-                }
-                let first = s.phase == Phase::Recording;
-                s.phase = Phase::Processing;
-                s.deadline = Instant::now() + Duration::from_secs(300);
-                let target = s.target.clone();
-                if let Some(target) = target.filter(|_| first) {
-                    if matches!(self.peers.get(&target), Some(Role::Client(_, true))) {
-                        self.emit(&target, Event::Processing { session });
-                    }
-                }
-                Ok(Reply::Ok)
-            }
-            Request::Complete {
-                session,
-                transcript,
-            } => {
-                let s = self
-                    .sessions
-                    .get_mut(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.provider != peer || !matches!(s.phase, Phase::Recording | Phase::Processing) {
-                    return Err(invalid("not recording or processing provider"));
-                }
-                if let Some(target) = s.target.clone() {
-                    s.phase = Phase::Delivering;
-                    s.deadline = Instant::now() + Duration::from_secs(10);
-                    self.emit(
-                        &target,
-                        Event::Transcript {
-                            session,
-                            transcript,
-                        },
-                    );
-                } else {
-                    self.sessions.remove(&session);
-                    self.emit(
-                        peer,
-                        Event::Finished {
-                            session,
-                            applied: false,
-                            error: Some("no receiving application".into()),
-                        },
-                    );
-                }
-                Ok(Reply::Ok)
-            }
-            Request::Acknowledge {
-                session,
-                applied,
-                error,
-            } => {
-                let s = self
-                    .sessions
-                    .get(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.target.as_deref() != Some(peer) || s.phase != Phase::Delivering {
-                    return Err(invalid("not delivering client"));
-                }
-                let provider = s.provider.clone();
-                self.sessions.remove(&session);
-                self.emit(
-                    &provider,
-                    Event::Finished {
-                        session,
-                        applied,
-                        error,
-                    },
-                );
-                Ok(Reply::Ok)
-            }
-            Request::Cancel { session } => {
-                let s = self
-                    .sessions
-                    .get(&session)
-                    .ok_or_else(|| invalid("unknown session"))?;
-                if s.provider != peer && s.target.as_deref() != Some(peer) {
-                    return Err(invalid("not session participant"));
-                }
-                self.cancel(&session, "cancelled by participant");
-                Ok(Reply::Ok)
-            }
-            Request::Ping => Ok(Reply::Ok),
+            return;
         }
+
+        // Active pending_end resolution (RFC §6.4 & §7.4).
+        let s = self.sessions.get_mut(&session).unwrap();
+        let pe = s.pending_end.take().unwrap();
+        s.last_activity = now;
+        let was_stalled = s.status.stalled;
+        s.status.stalled = false;
+        if accepted {
+            s.phase = LifecyclePhase::Processing;
+            s.status.phase = SessionPhase::Processing;
+            s.vis_pending = None;
+            s.vis_flush_at = None;
+        }
+        let status_after = s.status.clone();
+        let target = s.target.clone();
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if let Some(target) = target {
+            // RFC §5.4.3 & §6.4: Emit status(stalled: false) BEFORE EndReply ONLY when stalled was true.
+            if was_stalled {
+                self.emit_consumer(
+                    &target,
+                    ConsumerEvent::Status {
+                        session: session.clone(),
+                        status: status_after,
+                    },
+                );
+            }
+            if accepted {
+                self.reply_ok(
+                    &target,
+                    pe.consumer_cmd_id,
+                    &EndReply {
+                        accepted: true,
+                        code: None,
+                        message: None,
+                    },
+                );
+            } else {
+                self.reply_ok(
+                    &target,
+                    pe.consumer_cmd_id,
+                    &EndReply {
+                        accepted: false,
+                        code,
+                        message,
+                    },
+                );
+            }
+        }
+
+        if accepted {
+            self.notify_active_cleared(&session, None);
+        }
+    }
+
+    fn provider_complete(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        transcript: Transcript,
+        now: Instant,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "complete is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.get_mut(&session).unwrap();
+        let was_capturing = s.phase == LifecyclePhase::Capturing;
+        let auto_end = s.pending_end.take();
+        s.vis_pending = None;
+        s.vis_flush_at = None;
+        s.status.stalled = false;
+        s.status.phase = SessionPhase::Processing;
+        let target = s.target.clone();
+        let has_offers = !s.pending_offers.is_empty();
+
+        // RFC §3.5: Reply ok to Provider before any resulting Provider event (such as finished).
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if was_capturing {
+            if let (Some(target_ref), Some(pe)) = (&target, auto_end) {
+                // RFC §6.4: auto-accept reply MUST precede transcript event.
+                self.reply_ok(
+                    target_ref,
+                    pe.consumer_cmd_id,
+                    &EndReply {
+                        accepted: true,
+                        code: None,
+                        message: None,
+                    },
+                );
+            }
+            self.notify_active_cleared(&session, None);
+        }
+
+        if let Some(target) = target {
+            let s = self.sessions.get_mut(&session).unwrap();
+            s.phase = LifecyclePhase::Delivering;
+            s.delivery_deadline = Some(now + DELIVERY_TIMEOUT);
+            self.emit_consumer(
+                &target,
+                ConsumerEvent::Transcript {
+                    session,
+                    transcript,
+                },
+            );
+        } else if has_offers {
+            let s = self.sessions.get_mut(&session).unwrap();
+            s.phase = LifecyclePhase::Delivering;
+            s.pending_transcript = Some(transcript);
+        } else {
+            self.sessions.remove(&session);
+            self.emit_provider(
+                conn,
+                ProviderEvent::Finished {
+                    session,
+                    applied: false,
+                    message: Some("no captured consumer".into()),
+                },
+            );
+        }
+    }
+
+    fn provider_cancel(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        code: Option<String>,
+        message: Option<String>,
+    ) {
+        let Some(s) = self.sessions.get(&session) else {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "unknown session"),
+            );
+            return;
+        };
+        if s.provider != conn {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(error_codes::UNKNOWN_SESSION, "session owned by another provider"),
+            );
+            return;
+        }
+        if !matches!(
+            s.phase,
+            LifecyclePhase::Capturing | LifecyclePhase::Processing
+        ) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::INVALID_STATE,
+                    "cancel is only valid during Capturing or Processing",
+                ),
+            );
+            return;
+        }
+
+        let s = self.sessions.remove(&session).unwrap();
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+        if s.phase == LifecyclePhase::Capturing {
+            self.notify_active_cleared(&session, None);
+        }
+
+        let ended_code = code.unwrap_or_else(|| ended_codes::USER_CANCELLED.into());
+        if let Some(target) = s.target {
+            if let Some(pe) = s.pending_end {
+                self.reply_error(
+                    &target,
+                    pe.consumer_cmd_id,
+                    ApiError::new(error_codes::INVALID_STATE, "session cancelled"),
+                );
+            }
+            self.emit_consumer(
+                &target,
+                ConsumerEvent::Ended {
+                    session,
+                    code: ended_code,
+                    message,
+                },
+            );
+        } else {
+            for offered in s.pending_offers {
+                self.emit_consumer(
+                    &offered,
+                    ConsumerEvent::Ended {
+                        session: session.clone(),
+                        code: ended_code.clone(),
+                        message: message.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn alloc_session_id(&mut self) -> String {
+        self.next_session_seq += 1;
+        format!("s-{}", self.next_session_seq)
+    }
+
+    fn is_instance_focused(&self, instance: &AppInstanceId) -> bool {
+        self.focus.as_ref().is_some_and(|f| &f.instance == instance)
+    }
+
+    fn peer_has_feature(&self, conn: &str, feature: &str) -> bool {
+        self.peers
+            .get(conn)
+            .is_some_and(|p| p.has_feature(feature))
+    }
+
+    fn select_provider(&self) -> Option<(ConnId, String, Vec<String>)> {
+        self.provider_order.iter().find_map(|pid| {
+            let peer = self.peers.get(pid)?;
+            let (name, feats) = peer.provider_info()?;
+            Some((pid.clone(), name.to_string(), feats.to_vec()))
+        })
+    }
+
+    /// Find the unique external capturing session for `caller_instance` (RFC §6.3):
+    /// `phase == Capturing`, `target != null`, `pending_offers` empty, and `target` outside
+    /// `caller_instance`.
+    fn find_external_capturing_session(&self, caller_instance: &AppInstanceId) -> Option<String> {
+        self.sessions.values().find_map(|s| {
+            if s.phase != LifecyclePhase::Capturing || !s.pending_offers.is_empty() {
+                return None;
+            }
+            let owner = s.target.as_deref()?;
+            let owner_peer = self.peers.get(owner)?;
+            if &owner_peer.identity.app_instance == caller_instance {
+                return None;
+            }
+            Some(s.id.clone())
+        })
+    }
+
+    /// Emit one-shot `active_cleared` to focused Consumers that observed `{ "active": true }`
+    /// for `session_id`, suppressing delivery to `exclude_conn` (winning claimer, RFC §6.3).
+    fn notify_active_cleared(&mut self, session_id: &str, exclude_conn: Option<&str>) {
+        let mut to_notify = Vec::new();
+        if let Some(focus) = &mut self.focus {
+            let matching: Vec<ConnId> = focus
+                .active_watchers
+                .iter()
+                .filter(|(_, sid)| sid.as_str() == session_id)
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for cid in matching {
+                focus.active_watchers.remove(&cid);
+                if exclude_conn != Some(cid.as_str()) {
+                    to_notify.push(cid);
+                }
+            }
+        }
+        to_notify.sort();
+        for cid in to_notify {
+            if self.peers.contains_key(&cid) {
+                self.emit_consumer(&cid, ConsumerEvent::ActiveCleared);
+            }
+        }
+    }
+
+    fn reply_ok<T: Serialize>(&mut self, conn: &str, id: u32, payload: &T) {
+        if let Some(peer) = self.peers.get_mut(conn) {
+            peer.in_flight_ids.remove(&id);
+        }
+        let ok = serde_json::to_value(payload).expect("serialize ok reply");
+        self.actions.push(CoreAction::ReplyOk {
+            conn: conn.to_string(),
+            id,
+            ok,
+        });
+    }
+
+    fn reply_error(&mut self, conn: &str, id: u32, error: ApiError) {
+        if let Some(peer) = self.peers.get_mut(conn) {
+            peer.in_flight_ids.remove(&id);
+        }
+        self.actions.push(CoreAction::ReplyError {
+            conn: conn.to_string(),
+            id,
+            error,
+        });
+    }
+
+    fn emit_consumer(&mut self, conn: &str, event: ConsumerEvent) {
+        self.actions.push(CoreAction::ConsumerEvent {
+            conn: conn.to_string(),
+            event,
+        });
+    }
+
+    fn emit_provider(&mut self, conn: &str, event: ProviderEvent) {
+        self.actions.push(CoreAction::ProviderEvent {
+            conn: conn.to_string(),
+            event,
+        });
     }
 }

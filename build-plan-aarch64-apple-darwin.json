@@ -1,39 +1,39 @@
 {
   "version": 2,
   "roots": [
-    "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/bindings/c#dictation-api-c@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/bindings/node#dictation-api-node@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/bindings/python#dictation-api-python@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/crates/broker#dictation-broker@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/crates/broker#dictation-broker@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
-    "path+file:///tmp/dictation-api-unit2nix/xtask#0.1.0"
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/c#dictation-api-c@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/node#dictation-api-node@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/python#dictation-api-python@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/broker#dictation-broker@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/broker#dictation-broker@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
+    "path+file:///home/sirati/devel/rust/dictation-api/xtask#0.1.0"
   ],
   "workspaceMembers": {
-    "dictation-api": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
-    "dictation-api-c": "path+file:///tmp/dictation-api-unit2nix/bindings/c#dictation-api-c@0.1.0",
-    "dictation-api-node": "path+file:///tmp/dictation-api-unit2nix/bindings/node#dictation-api-node@0.1.0",
-    "dictation-api-python": "path+file:///tmp/dictation-api-unit2nix/bindings/python#dictation-api-python@0.1.0",
-    "dictation-broker": "path+file:///tmp/dictation-api-unit2nix/crates/broker#dictation-broker@0.1.0",
-    "dictation-protocol": "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
-    "xtask": "path+file:///tmp/dictation-api-unit2nix/xtask#0.1.0"
+    "dictation-api": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
+    "dictation-api-c": "path+file:///home/sirati/devel/rust/dictation-api/bindings/c#dictation-api-c@0.1.0",
+    "dictation-api-node": "path+file:///home/sirati/devel/rust/dictation-api/bindings/node#dictation-api-node@0.1.0",
+    "dictation-api-python": "path+file:///home/sirati/devel/rust/dictation-api/bindings/python#dictation-api-python@0.1.0",
+    "dictation-broker": "path+file:///home/sirati/devel/rust/dictation-api/crates/broker#dictation-broker@0.1.0",
+    "dictation-protocol": "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
+    "xtask": "path+file:///home/sirati/devel/rust/dictation-api/xtask#0.1.0"
   },
   "target": "aarch64-apple-darwin",
-  "cargoLockHash": "bd0e09ebfde3133dfa969b92df736f6f915c0e05e5a62e947c79ea6e39f2c307",
-  "inputsHash": "a6145e1258bc4d8f0df8e19a99b4fab18c59485d13dba2c8b534f5c16983c8af",
+  "cargoLockHash": "601f96b6cea6fcc65fba24ef69730624f4467e702d5380b8addeec42872a4546",
+  "inputsHash": "b0d3d265a6e54b27e40e4ed15097c57945ac665f3e1adb477c32621a521c8f85",
   "manifestHashes": {
     "Cargo.toml": "fc5d0e8c875e4aa7ba2ce6000c3881ad8351f6bd7f6e8aeb792313120551b86a",
     "bindings/c/Cargo.toml": "1278741dc065e05c52a0ffbd511984eb0abd1523e3214dffa8393def3009bcad",
     "bindings/node/Cargo.toml": "7f75ef2e09f374d789637c7d74f7598796eee32607f417209bc2a0c90177fbbf",
     "bindings/python/Cargo.toml": "13ae6c2d02b4220400f7581b7b9070f84b569fd6a04b27142aeb4fec7ecebd26",
-    "crates/broker/Cargo.toml": "7f5c1b4d1dc271bfe43ad91ad0ee42ec1e92cfddbfc37335e01c0b2058480805",
+    "crates/broker/Cargo.toml": "f56ee1eb73ce8fbad93cd5bdf476511c2949c6f8e11c2a8605086666d2ac9719",
     "crates/client/Cargo.toml": "38d2589f4e1838b2c2652185715c513cf42ace6307b62f993a577e16e2d9a4f7",
     "crates/protocol/Cargo.toml": "ff055cd268c09e2dd63ef5e1ba4a6c3d5f075877da33b0211538062f921607c8",
     "xtask/Cargo.toml": "fb484921b4844e1f4acd674a266315f594160bfa7c767ba11485db031190ebbb"
   },
   "crates": {
-    "path+file:///tmp/dictation-api-unit2nix/bindings/c#dictation-api-c@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/c#dictation-api-c@0.1.0": {
       "crateName": "dictation-api-c",
       "version": "0.1.0",
       "edition": "2024",
@@ -45,7 +45,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         }
       ],
@@ -63,7 +63,7 @@
       "links": null,
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/bindings/node#dictation-api-node@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/node#dictation-api-node@0.1.0": {
       "crateName": "dictation-api-node",
       "version": "0.1.0",
       "edition": "2024",
@@ -75,7 +75,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         },
         {
@@ -113,7 +113,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         },
         {
@@ -138,7 +138,7 @@
       "links": null,
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/bindings/python#dictation-api-python@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/bindings/python#dictation-api-python@0.1.0": {
       "crateName": "dictation-api-python",
       "version": "0.1.0",
       "edition": "2024",
@@ -150,7 +150,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         },
         {
@@ -180,7 +180,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         },
         {
@@ -197,7 +197,7 @@
       "links": null,
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/crates/broker#dictation-broker@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/broker#dictation-broker@0.1.0": {
       "crateName": "dictation-broker",
       "version": "0.1.0",
       "edition": "2024",
@@ -209,11 +209,11 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0",
           "externCrateName": "dictation_api"
         },
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
           "externCrateName": "dictation_protocol"
         },
         {
@@ -231,6 +231,10 @@
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#fs2@0.4.3",
           "externCrateName": "fs2"
+        },
+        {
+          "packageId": "registry+https://github.com/rust-lang/crates.io-index#libc@0.2.191",
+          "externCrateName": "libc"
         },
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#objc2-app-kit@0.3.2",
@@ -288,7 +292,7 @@
       "links": null,
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/crates/client#dictation-api@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/client#dictation-api@0.1.0": {
       "crateName": "dictation-api",
       "version": "0.1.0",
       "edition": "2024",
@@ -300,7 +304,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
           "externCrateName": "dictation_protocol"
         },
         {
@@ -333,7 +337,7 @@
       "description": "Application and provider SDK for the local dictation broker",
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0": {
       "crateName": "dictation-protocol",
       "version": "0.1.0",
       "edition": "2024",
@@ -369,7 +373,7 @@
       "links": null,
       "license": "MIT OR Apache-2.0"
     },
-    "path+file:///tmp/dictation-api-unit2nix/xtask#0.1.0": {
+    "path+file:///home/sirati/devel/rust/dictation-api/xtask#0.1.0": {
       "crateName": "xtask",
       "version": "0.1.0",
       "edition": "2024",
@@ -381,7 +385,7 @@
       "features": [],
       "dependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
           "externCrateName": "dictation_protocol"
         },
         {
@@ -411,7 +415,7 @@
       },
       "devDependencies": [
         {
-          "packageId": "path+file:///tmp/dictation-api-unit2nix/crates/protocol#dictation-protocol@0.1.0",
+          "packageId": "path+file:///home/sirati/devel/rust/dictation-api/crates/protocol#dictation-protocol@0.1.0",
           "externCrateName": "dictation_protocol"
         },
         {
@@ -961,7 +965,9 @@
       "source": {
         "type": "crates-io"
       },
-      "features": [],
+      "features": [
+        "termination"
+      ],
       "dependencies": [
         {
           "packageId": "registry+https://github.com/rust-lang/crates.io-index#dispatch2@0.3.1",

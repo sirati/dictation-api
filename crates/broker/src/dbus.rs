@@ -1,98 +1,134 @@
-//! D-Bus front end. Each caller's unique bus name gets its own broker connection.
-use std::{
-    collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
+//! Optional Linux D-Bus file descriptor bridge (RFC §3.3).
+//!
+//! Exposes `org.dictationapi.Broker` at `/org/dictationapi/Broker` with two interfaces:
+//! - `org.dictationapi.Consumer`: `Connect() -> (h unix_fd)`
+//! - `org.dictationapi.Provider`: `Connect() -> (h unix_fd)`
+//!
+//! Each caller is authenticated via `org.freedesktop.DBus.GetConnectionCredentials`, verified
+//! against the Broker's effective UID, and bound to a fresh `AF_UNIX` socket pair whose Broker
+//! end carries the D-Bus-verified `PeerIdentity` (ignoring `SO_PEERCRED` on the pair).
+
+use crate::{
+    core::PeerIdentity,
+    focus::{linux_process_start_time, resolve_app_instance},
+    server::{ServerContext, attach_unix_peer},
 };
-pub struct BrokerBus {
-    endpoint: PathBuf,
-    connections: Arc<Mutex<HashMap<String, dictation_api::Connection>>>,
-}
-impl BrokerBus {
-    fn connection(
-        &self,
-        header: &zbus::message::Header<'_>,
-    ) -> zbus::fdo::Result<dictation_api::Connection> {
-        let sender = header
-            .sender()
-            .ok_or_else(|| zbus::fdo::Error::AccessDenied("missing sender".into()))?
-            .to_string();
-        let mut connections = self.connections.lock().unwrap();
-        if let Some(connection) = connections.get(&sender) {
-            return Ok(connection.clone());
-        }
-        if connections.len() >= 256 {
-            return Err(zbus::fdo::Error::LimitsExceeded("connection limit".into()));
-        }
-        let connection = dictation_api::Connection::connect(Some(&self.endpoint))
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
-        connections.insert(sender, connection.clone());
-        Ok(connection)
+use dictation_protocol::Role;
+use std::os::unix::net::UnixStream;
+use zbus::zvariant::OwnedFd;
+
+async fn authenticate_and_bridge(
+    connection: &zbus::Connection,
+    header: &zbus::message::Header<'_>,
+    role: Role,
+    ctx: &ServerContext,
+) -> zbus::fdo::Result<OwnedFd> {
+    let sender = header
+        .sender()
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("missing D-Bus sender".into()))?;
+    let dbus = zbus::fdo::DBusProxy::new(connection)
+        .await
+        .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+
+    let creds = dbus
+        .get_connection_credentials(sender.to_owned().into())
+        .await
+        .map_err(|e| zbus::fdo::Error::AccessDenied(format!("credential lookup failed: {e}")))?;
+
+    let uid = creds
+        .unix_user_id()
+        .ok_or_else(|| zbus::fdo::Error::AccessDenied("missing UnixUserID credential".into()))?;
+    let expected_uid = unsafe { libc::geteuid() };
+    if uid != expected_uid {
+        return Err(zbus::fdo::Error::AccessDenied(
+            "D-Bus caller UID does not match broker UID".into(),
+        ));
     }
-}
-#[zbus::interface(name = "org.dictationapi.Broker1")]
-impl BrokerBus {
-    async fn request(
-        &self,
-        json: String,
-        #[zbus(header)] header: zbus::message::Header<'_>,
-    ) -> zbus::fdo::Result<String> {
-        let connection = self.connection(&header)?;
-        tokio::task::spawn_blocking(move || connection.request_json(&json))
+
+    let pid = match creds.process_id() {
+        Some(pid) if pid > 0 => pid,
+        _ => dbus
+            .get_connection_unix_process_id(sender.to_owned().into())
             .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
+            .map_err(|e| zbus::fdo::Error::AccessDenied(format!("PID lookup failed: {e}")))?,
+    };
+    if pid == 0 {
+        return Err(zbus::fdo::Error::AccessDenied(
+            "invalid zero PID for D-Bus caller".into(),
+        ));
     }
-    async fn next_event(
+
+    let identity = PeerIdentity {
+        pid,
+        start_time: linux_process_start_time(pid),
+        app_instance: resolve_app_instance(pid),
+    };
+
+    let (broker_end, peer_end) =
+        UnixStream::pair().map_err(|e| zbus::fdo::Error::Failed(format!("socketpair failed: {e}")))?;
+
+    // Hand the Broker end directly to the server with the D-Bus-verified PeerIdentity;
+    // NEVER inspect SO_PEERCRED on the socket pair (RFC §3.3).
+    attach_unix_peer(broker_end, role, identity, ctx.clone());
+
+    let owned_fd: std::os::fd::OwnedFd = peer_end.into();
+    Ok(OwnedFd::from(owned_fd))
+}
+
+struct ConsumerBridge {
+    ctx: ServerContext,
+}
+
+#[zbus::interface(name = "org.dictationapi.Consumer")]
+impl ConsumerBridge {
+    async fn connect(
         &self,
-        timeout_ms: u32,
+        #[zbus(connection)] connection: &zbus::Connection,
         #[zbus(header)] header: zbus::message::Header<'_>,
-    ) -> zbus::fdo::Result<String> {
-        let connection = self.connection(&header)?;
-        tokio::task::spawn_blocking(move || connection.next_event_json(timeout_ms.min(30_000)))
-            .await
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?
-            .map(|v| v.unwrap_or_else(|| "null".into()))
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))
-    }
-    fn close(&self, #[zbus(header)] header: zbus::message::Header<'_>) {
-        if let Some(sender) = header.sender() {
-            self.connections.lock().unwrap().remove(sender.as_str());
-        }
+    ) -> zbus::fdo::Result<OwnedFd> {
+        authenticate_and_bridge(connection, &header, Role::Consumer, &self.ctx).await
     }
 }
-pub fn start(endpoint: PathBuf) {
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("D-Bus runtime");
-        let result: Result<(), Box<dyn std::error::Error>> = runtime.block_on(async {
-            use futures_util::StreamExt;
-            let connections = Arc::new(Mutex::default());
-            let connection = zbus::connection::Builder::session()?
-                .name("org.dictationapi.Broker1")?
-                .serve_at(
-                    "/org/dictationapi/Broker1",
-                    BrokerBus {
-                        endpoint,
-                        connections: connections.clone(),
-                    },
-                )?
+
+struct ProviderBridge {
+    ctx: ServerContext,
+}
+
+#[zbus::interface(name = "org.dictationapi.Provider")]
+impl ProviderBridge {
+    async fn connect(
+        &self,
+        #[zbus(connection)] connection: &zbus::Connection,
+        #[zbus(header)] header: zbus::message::Header<'_>,
+    ) -> zbus::fdo::Result<OwnedFd> {
+        authenticate_and_bridge(connection, &header, Role::Provider, &self.ctx).await
+    }
+}
+
+/// Start the optional Linux session D-Bus FD bridge on a background thread.
+pub fn start(ctx: ServerContext) {
+    let _ = std::thread::Builder::new()
+        .name("dictation-dbus".into())
+        .spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
                 .build()
-                .await?;
-            let proxy = zbus::fdo::DBusProxy::new(&connection).await?;
-            let mut changes = proxy.receive_name_owner_changed().await?;
-            while let Some(change) = changes.next().await {
-                let args = change.args()?;
-                if args.new_owner().is_none() {
-                    connections.lock().unwrap().remove(args.name().as_str());
-                }
+                .expect("D-Bus runtime");
+            let result: Result<(), Box<dyn std::error::Error>> = runtime.block_on(async {
+                let _connection = zbus::connection::Builder::session()?
+                    .name("org.dictationapi.Broker")?
+                    .serve_at(
+                        "/org/dictationapi/Broker",
+                        ConsumerBridge { ctx: ctx.clone() },
+                    )?
+                    .serve_at("/org/dictationapi/Broker", ProviderBridge { ctx })?
+                    .build()
+                    .await?;
+                std::future::pending::<()>().await;
+                Ok(())
+            });
+            if let Err(error) = result {
+                eprintln!("D-Bus API unavailable: {error}");
             }
-            Ok(())
         });
-        if let Err(error) = result {
-            eprintln!("D-Bus API unavailable: {error}");
-        }
-    });
 }

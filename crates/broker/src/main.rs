@@ -1,3 +1,5 @@
+use dictation_api::{ApplicationInfo, Consumer};
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref().unwrap_or("run") {
@@ -12,8 +14,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         "uninstall" => dictation_broker::service::uninstall(),
         "status" => {
-            let connection = dictation_api::Connection::connect(None)?;
-            connection.request(dictation_protocol::Request::Ping)?;
+            let consumer = Consumer::connect(
+                ApplicationInfo {
+                    id: "org.dictationapi.broker.status".into(),
+                    name: "dictation-broker status".into(),
+                    icon_png: None,
+                },
+                Vec::new(),
+                None,
+            )?;
+            let _ = consumer.close();
             println!("running");
             Ok(())
         }

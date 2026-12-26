@@ -1,17 +1,33 @@
-//! Two-sided SDK for applications and dictation engines.
+//! Two-sided DDP 0.1 client SDK for Consumer applications and speech Providers.
+
+mod transport;
+
 pub use dictation_protocol::*;
+
+use dictation_protocol::wire::{
+    BrokerMessage, FrameError, encode_command, encode_command_value, parse_broker_message,
+    read_frame, validate_ijson,
+};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::Value;
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
-    net::{Shutdown, TcpStream},
+    io::{BufReader, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+use transport::IpcStream;
+
+/// Default timeout for Broker command replies (covers `START_TIMEOUT` and `END_INTENT_TIMEOUT`).
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Bounded capacity of the inbound event channel per `Connection`.
+const EVENT_CHANNEL_CAPACITY: usize = 512;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -20,140 +36,236 @@ pub enum Error {
     #[error("{0}")]
     Json(#[from] serde_json::Error),
     #[error("{0}")]
+    Frame(#[from] FrameError),
+    #[error("{0}")]
+    Validation(#[from] ValidationError),
+    #[error("{0}")]
     Broker(#[from] ApiError),
+    #[error("endpoint does not expose a {0:?} path")]
+    MissingRoleEndpoint(Role),
+    #[error("unsupported transport for this platform: {0:?}")]
+    UnsupportedTransport(Transport),
     #[error("broker disconnected")]
     Disconnected,
     #[error("broker request timed out")]
     Timeout,
-    #[error("invalid broker response")]
-    InvalidResponse,
+    #[error("invalid broker response: {0}")]
+    InvalidResponse(String),
 }
-pub type Result<T> = std::result::Result<T, Error>;
-type Pending = Arc<Mutex<HashMap<u32, mpsc::Sender<std::result::Result<Reply, ApiError>>>>>;
 
-pub fn default_home() -> PathBuf {
-    if let Some(path) = std::env::var_os("DICTATION_API_HOME") {
-        return path.into();
-    }
-    let dirs = directories::ProjectDirs::from("org", "dictationapi", "dictation-api")
-        .expect("user home directory");
-    dirs.runtime_dir()
-        .unwrap_or_else(|| dirs.data_local_dir())
-        .to_path_buf()
+pub type Result<T> = std::result::Result<T, Error>;
+
+type ReplyResult = std::result::Result<Value, ApiError>;
+type Pending = Arc<Mutex<HashMap<u32, mpsc::Sender<ReplyResult>>>>;
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
+
+/// Resolve the per-user Broker runtime directory per RFC §3.2.
+///
+/// Order:
+/// - `$DICTATION_API_HOME` if set and non-empty
+/// - macOS: `$HOME/Library/Caches/dictation-api` (stays within the 104-byte `sun_path` limit)
+/// - Windows: `%LOCALAPPDATA%\dictation-api`
+/// - Linux/BSD: `$XDG_RUNTIME_DIR/dictation-api` -> `$XDG_DATA_HOME/dictation-api` ->
+///   `$HOME/.local/share/dictation-api`
+pub fn default_home() -> PathBuf {
+    if let Some(path) = non_empty_env_path("DICTATION_API_HOME") {
+        return path;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = non_empty_env_path("HOME") {
+            return home.join("Library/Caches/dictation-api");
+        }
+        let dirs = directories::BaseDirs::new().expect("user home directory");
+        dirs.cache_dir().join("dictation-api")
+    }
+
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = non_empty_env_path("LOCALAPPDATA") {
+            return local_app_data.join("dictation-api");
+        }
+        let dirs = directories::BaseDirs::new().expect("user local app data directory");
+        dirs.data_local_dir().join("dictation-api")
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(runtime_dir) = non_empty_env_path("XDG_RUNTIME_DIR") {
+            return runtime_dir.join("dictation-api");
+        }
+        if let Some(data_home) = non_empty_env_path("XDG_DATA_HOME") {
+            return data_home.join("dictation-api");
+        }
+        if let Some(home) = non_empty_env_path("HOME") {
+            return home.join(".local/share/dictation-api");
+        }
+        let dirs = directories::BaseDirs::new().expect("user home directory");
+        dirs.data_local_dir().join("dictation-api")
+    }
+}
+
+/// Default path to the per-user discovery file (`$DICTATION_API_HOME/endpoint.json`).
 pub fn default_endpoint() -> PathBuf {
     default_home().join("endpoint.json")
 }
 
-struct Inner {
-    writer: Mutex<TcpStream>,
-    pending: Pending,
-    events: Mutex<mpsc::Receiver<Event>>,
-    next: AtomicU32,
+/// Read, parse (strict I-JSON), and validate the Broker discovery file (RFC §3.2).
+pub fn load_endpoint(path: Option<&Path>) -> Result<Endpoint> {
+    let path = path.map(Path::to_path_buf).unwrap_or_else(default_endpoint);
+    let bytes = std::fs::read(path)?;
+    let value = validate_ijson(&bytes)?;
+    let endpoint: Endpoint = serde_json::from_value(value)?;
+    endpoint.validate()?;
+    Ok(endpoint)
 }
+
+struct Inner {
+    role: Role,
+    writer: Mutex<IpcStream>,
+    pending: Pending,
+    events: Mutex<mpsc::Receiver<Value>>,
+    next_id: AtomicU32,
+    request_timeout_ms: AtomicU64,
+}
+
 impl Drop for Inner {
     fn drop(&mut self) {
         if let Ok(stream) = self.writer.lock() {
-            let _ = stream.shutdown(Shutdown::Both);
+            let _ = stream.shutdown();
         }
     }
 }
 
+/// Low-level local IPC connection to the Broker's Consumer or Provider endpoint.
 #[derive(Clone)]
 pub struct Connection(Arc<Inner>);
+
 impl Connection {
-    /// Connect using the broker's private discovery file. No network discovery is used.
-    pub fn connect(endpoint: Option<&Path>) -> Result<Self> {
-        let path = endpoint
-            .map(Path::to_path_buf)
-            .unwrap_or_else(default_endpoint);
-        let endpoint: Endpoint = serde_json::from_slice(&std::fs::read(path)?)?;
-        if !endpoint.address.ip().is_loopback() || endpoint.version != PROTOCOL_VERSION {
-            return Err(Error::InvalidResponse);
+    /// Connect to the Broker using the discovery file for `role` (`Consumer` or `Provider`).
+    pub fn connect(role: Role, endpoint: Option<&Path>) -> Result<Self> {
+        let ep = load_endpoint(endpoint)?;
+        match ep.transport {
+            #[cfg(unix)]
+            Transport::Unix => {}
+            #[cfg(windows)]
+            Transport::NamedPipe => {}
+            other => return Err(Error::UnsupportedTransport(other)),
         }
-        let mut stream = TcpStream::connect_timeout(&endpoint.address, Duration::from_secs(3))?;
-        stream.set_nodelay(true)?;
-        serde_json::to_writer(
-            &mut stream,
-            &Hello {
-                version: PROTOCOL_VERSION,
-                token: endpoint.token,
-            },
-        )?;
-        stream.write_all(b"\n")?;
+        let socket_path = ep
+            .path_for(role)
+            .ok_or(Error::MissingRoleEndpoint(role))?;
+        Self::connect_path(role, Path::new(socket_path))
+    }
+
+    /// Connect directly to a local Unix socket or Windows Named Pipe path.
+    pub fn connect_path(role: Role, socket_path: &Path) -> Result<Self> {
+        let stream = IpcStream::connect(socket_path)?;
         let read_stream = stream.try_clone()?;
         let pending: Pending = Arc::default();
-        let pending_reader = pending.clone();
-        let (events_tx, events_rx) = mpsc::sync_channel(256);
+        let pending_reader = Arc::clone(&pending);
+        let (events_tx, events_rx) = mpsc::sync_channel::<Value>(EVENT_CHANNEL_CAPACITY);
+
         std::thread::Builder::new()
             .name("dictation-api-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(read_stream);
                 loop {
-                    let mut line = String::new();
-                    let count = match reader
-                        .by_ref()
-                        .take((MAX_FRAME_BYTES + 1) as u64)
-                        .read_line(&mut line)
-                    {
-                        Ok(n) => n,
-                        Err(_) => break,
+                    let frame = match read_frame(&mut reader) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) | Err(_) => break,
                     };
-                    if count == 0 || count > MAX_FRAME_BYTES || !line.ends_with('\n') {
-                        break;
-                    }
-                    match serde_json::from_str::<Message>(&line) {
-                        Ok(Message::Response { id, reply, error }) => {
-                            if let Some(sender) = pending_reader.lock().unwrap().remove(&id) {
-                                let result = match (reply, error) {
-                                    (Some(reply), None) => Ok(reply),
-                                    (_, Some(error)) => Err(error),
-                                    _ => Err(ApiError::new("protocol", "missing reply")),
-                                };
-                                let _ = sender.send(result);
+                    match parse_broker_message(&frame) {
+                        Ok(BrokerMessage::Ok { id, ok }) => {
+                            if let Some(tx) = pending_reader.lock().unwrap().remove(&id) {
+                                let _ = tx.send(Ok(ok));
                             }
                         }
-                        Ok(Message::Event { event }) => {
-                            if events_tx.try_send(event).is_err() {
+                        Ok(BrokerMessage::Error { id, error }) => {
+                            if let Some(tx) = pending_reader.lock().unwrap().remove(&id) {
+                                let _ = tx.send(Err(error));
+                            }
+                        }
+                        Ok(BrokerMessage::Event { payload, .. }) => {
+                            if events_tx.try_send(payload).is_err() {
                                 break;
                             }
                         }
                         Err(_) => break,
                     }
                 }
+                // Wake all pending callers immediately; drop `events_tx` without fabricating
+                // a synthetic `disconnected` event so abrupt EOF is distinguishable from a
+                // Broker-emitted `disconnected(code)` notice (RFC §5.4.3, §8.2).
                 pending_reader.lock().unwrap().clear();
-                let _ = reader.get_ref().shutdown(Shutdown::Both);
-                let _ = events_tx.try_send(Event::Disconnected {
-                    reason: "broker connection closed".into(),
-                });
+                let _ = reader.get_ref().shutdown();
             })?;
+
         Ok(Self(Arc::new(Inner {
+            role,
             writer: Mutex::new(stream),
             pending,
             events: Mutex::new(events_rx),
-            next: AtomicU32::new(1),
+            next_id: AtomicU32::new(1),
+            request_timeout_ms: AtomicU64::new(DEFAULT_REQUEST_TIMEOUT.as_millis() as u64),
         })))
     }
-    pub fn request(&self, request: Request) -> Result<Reply> {
-        let id = self.0.next.fetch_add(1, Ordering::Relaxed);
+
+    pub fn role(&self) -> Role {
+        self.0.role
+    }
+
+    pub fn set_request_timeout(&self, timeout: Duration) {
+        let ms = timeout.as_millis().clamp(1, u64::MAX as u128) as u64;
+        self.0.request_timeout_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn request_timeout(&self) -> Duration {
+        Duration::from_millis(self.0.request_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    fn send_and_wait<F>(&self, encode: F) -> Result<Value>
+    where
+        F: FnOnce(u32) -> std::result::Result<Vec<u8>, FrameError>,
+    {
         let (sender, receiver) = mpsc::channel();
-        self.0.pending.lock().unwrap().insert(id, sender);
-        let written = (|| -> Result<()> {
-            let mut stream = self.0.writer.lock().unwrap();
-            let bytes = serde_json::to_vec(&Command { id, request })?;
-            if bytes.len() >= MAX_FRAME_BYTES {
-                return Err(ApiError::new("too_large", "request exceeds frame limit").into());
+        let id = {
+            let mut pending = self.0.pending.lock().unwrap();
+            loop {
+                let candidate = self.0.next_id.fetch_add(1, Ordering::Relaxed);
+                if !pending.contains_key(&candidate) {
+                    pending.insert(candidate, sender);
+                    break candidate;
+                }
             }
-            stream.write_all(&bytes)?;
-            stream.write_all(b"\n")?;
-            Ok(())
-        })();
-        if let Err(error) = written {
+        };
+
+        let encoded = match encode(id) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.0.pending.lock().unwrap().remove(&id);
+                return Err(Error::Frame(err));
+            }
+        };
+
+        let write_res = {
+            let mut stream = self.0.writer.lock().unwrap();
+            stream.write_all(&encoded).and_then(|()| stream.flush())
+        };
+        if let Err(err) = write_res {
             self.0.pending.lock().unwrap().remove(&id);
-            return Err(error);
+            return Err(Error::Io(err));
         }
-        match receiver.recv_timeout(Duration::from_secs(10)) {
-            Ok(result) => result.map_err(Error::Broker),
+
+        match receiver.recv_timeout(self.request_timeout()) {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(api_err)) => Err(Error::Broker(api_err)),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Disconnected),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 self.0.pending.lock().unwrap().remove(&id);
@@ -161,135 +273,925 @@ impl Connection {
             }
         }
     }
-    pub fn next_event(&self, timeout: Duration) -> Result<Option<Event>> {
+
+    /// Send a raw JSON request object (must contain `"op"` and must not contain `"id"`)
+    /// and return the `"ok"` JSON object payload.
+    pub fn request_value(&self, request: Value) -> Result<Value> {
+        self.send_and_wait(|id| encode_command_value(id, request))
+    }
+
+    /// Send a typed request (e.g. `ConsumerRequest` or `ProviderRequest`) and decode the reply.
+    pub fn request_typed<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        request: &Req,
+    ) -> Result<Resp> {
+        let ok = self.send_and_wait(|id| encode_command(id, request))?;
+        serde_json::from_value(ok).map_err(|e| Error::InvalidResponse(e.to_string()))
+    }
+
+    /// Send a JSON-encoded request string (for FFI/language bindings) and return the `"ok"` JSON.
+    pub fn request_json(&self, json: &str) -> Result<String> {
+        let value = validate_ijson(json.as_bytes())?;
+        let reply = self.request_value(value)?;
+        Ok(serde_json::to_string(&reply)?)
+    }
+
+    /// Wait up to `timeout` for the next raw Broker event JSON object.
+    ///
+    /// Returns `Ok(None)` on timeout, or `Err(Error::Disconnected)` once the connection closes
+    /// and all buffered events have been drained.
+    pub fn next_raw_event(&self, timeout: Duration) -> Result<Option<Value>> {
         match self.0.events.lock().unwrap().recv_timeout(timeout) {
             Ok(event) => Ok(Some(event)),
             Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(Error::Disconnected),
         }
     }
-    pub fn close(&self) -> Result<()> {
-        self.0.writer.lock().unwrap().shutdown(Shutdown::Both)?;
-        Ok(())
-    }
-    pub fn request_json(&self, request: &str) -> Result<String> {
-        Ok(serde_json::to_string(
-            &self.request(serde_json::from_str(request)?)?,
-        )?)
-    }
+
+    /// Wait up to `timeout_ms` milliseconds for the next event serialized as JSON.
     pub fn next_event_json(&self, timeout_ms: u32) -> Result<Option<String>> {
-        self.next_event(Duration::from_millis(timeout_ms.into()))?
-            .map(|event| serde_json::to_string(&event).map_err(Error::from))
+        self.next_raw_event(Duration::from_millis(u64::from(timeout_ms)))?
+            .map(|ev| serde_json::to_string(&ev).map_err(Error::from))
             .transpose()
+    }
+
+    /// Close the underlying IPC connection and stop the reader thread.
+    pub fn close(&self) -> Result<()> {
+        self.0.writer.lock().unwrap().shutdown()?;
+        Ok(())
     }
 }
 
+/// High-level DDP 0.1 Consumer client (performs `hello` on `connect`).
 #[derive(Clone)]
-pub struct Client {
+pub struct Consumer {
     connection: Connection,
+    protocol_minor: u32,
+    features: Vec<String>,
 }
-impl Client {
-    pub fn connect(application: Application, endpoint: Option<&Path>) -> Result<Self> {
-        let connection = Connection::connect(endpoint)?;
-        connection.request(Request::RegisterClient {
+
+impl Consumer {
+    /// Connect to the Consumer endpoint via `endpoint.json` (or default) and perform `hello`.
+    pub fn connect(
+        application: ApplicationInfo,
+        features: Vec<String>,
+        endpoint: Option<&Path>,
+    ) -> Result<Self> {
+        let connection = Connection::connect(Role::Consumer, endpoint)?;
+        Self::from_connection(connection, application, features)
+    }
+
+    /// Connect directly to a Consumer socket/pipe path and perform `hello`.
+    pub fn connect_path(
+        application: ApplicationInfo,
+        features: Vec<String>,
+        socket_path: &Path,
+    ) -> Result<Self> {
+        let connection = Connection::connect_path(Role::Consumer, socket_path)?;
+        Self::from_connection(connection, application, features)
+    }
+
+    /// Complete the Consumer `hello` handshake over an existing `Connection`.
+    pub fn from_connection(
+        connection: Connection,
+        application: ApplicationInfo,
+        features: Vec<String>,
+    ) -> Result<Self> {
+        let reply: HelloReply = connection.request_typed(&ConsumerRequest::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
             application,
-            processing: true,
+            features,
         })?;
-        Ok(Self { connection })
-    }
-    pub fn activate(&self) -> Result<u32> {
-        match self.connection.request(Request::Activate)? {
-            Reply::Activated { activation } => Ok(activation),
-            _ => Err(Error::InvalidResponse),
+        if reply.major != PROTOCOL_MAJOR {
+            let _ = connection.close();
+            return Err(Error::InvalidResponse(format!(
+                "unsupported broker major version {}",
+                reply.major
+            )));
         }
+        Ok(Self {
+            connection,
+            protocol_minor: reply.minor,
+            features: reply.features,
+        })
     }
-    pub fn deactivate(&self, activation: u32) -> Result<()> {
-        self.connection
-            .request(Request::Deactivate { activation })?;
-        Ok(())
+
+    pub fn protocol_minor(&self) -> u32 {
+        self.protocol_minor
     }
-    pub fn respond(&self, session: &str, accept: bool, audio: AudioFeatures) -> Result<()> {
-        self.connection.request(Request::Respond {
-            session: session.into(),
-            accept,
-            audio,
-        })?;
-        Ok(())
+
+    pub fn features(&self) -> &[String] {
+        &self.features
     }
-    pub fn acknowledge(&self, session: &str, applied: bool, error: Option<String>) -> Result<()> {
-        self.connection.request(Request::Acknowledge {
-            session: session.into(),
-            applied,
-            error,
-        })?;
-        Ok(())
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
     }
-    pub fn cancel(&self, session: &str) -> Result<()> {
-        self.connection.request(Request::Cancel {
-            session: session.into(),
-        })?;
-        Ok(())
-    }
-    pub fn next_event(&self, timeout: Duration) -> Result<Option<Event>> {
-        self.connection.next_event(timeout)
-    }
+
     pub fn connection(&self) -> &Connection {
         &self.connection
     }
+
+    pub fn close(&self) -> Result<()> {
+        self.connection.close()
+    }
+
+    pub fn start(&self, context: Option<DictationContext>) -> Result<SessionSnapshot> {
+        self.connection
+            .request_typed(&ConsumerRequest::Start { context })
+    }
+
+    pub fn accept(
+        &self,
+        session: &str,
+        context: Option<DictationContext>,
+    ) -> Result<SessionSnapshot> {
+        self.connection.request_typed(&ConsumerRequest::Accept {
+            session: session.to_string(),
+            context,
+        })
+    }
+
+    pub fn decline(&self, session: &str) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ConsumerRequest::Decline {
+            session: session.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn query_active(&self) -> Result<bool> {
+        let reply: ActiveStatusReply = self
+            .connection
+            .request_typed(&ConsumerRequest::QueryActive)?;
+        Ok(reply.active)
+    }
+
+    pub fn claim(&self, context: Option<DictationContext>) -> Result<SessionSnapshot> {
+        self.connection
+            .request_typed(&ConsumerRequest::Claim { context })
+    }
+
+    pub fn context(&self, session: &str, context: Option<DictationContext>) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ConsumerRequest::Context {
+            session: session.to_string(),
+            context,
+        })?;
+        Ok(())
+    }
+
+    pub fn end(&self, session: &str) -> Result<EndReply> {
+        self.connection.request_typed(&ConsumerRequest::End {
+            session: session.to_string(),
+        })
+    }
+
+    pub fn ack(&self, session: &str, applied: bool, message: Option<String>) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ConsumerRequest::Ack {
+            session: session.to_string(),
+            applied,
+            message,
+        })?;
+        Ok(())
+    }
+
+    pub fn cancel(
+        &self,
+        session: &str,
+        code: Option<String>,
+        message: Option<String>,
+    ) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ConsumerRequest::Cancel {
+            session: session.to_string(),
+            code,
+            message,
+        })?;
+        Ok(())
+    }
+
+    /// Wait up to `timeout` for the next DDP 0.1 `ConsumerEvent`.
+    ///
+    /// Unrecognized future/extension event names are ignored per RFC §4.2 rule 4.
+    pub fn next_event(&self, timeout: Duration) -> Result<Option<ConsumerEvent>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(val) = self.connection.next_raw_event(remaining)? else {
+                return Ok(None);
+            };
+            let name = val
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::InvalidResponse("event missing string 'event' field".into()))?;
+            if !ConsumerEvent::is_known_event_name(name) {
+                continue;
+            }
+            let event: ConsumerEvent =
+                serde_json::from_value(val).map_err(|e| Error::InvalidResponse(e.to_string()))?;
+            return Ok(Some(event));
+        }
+    }
+
+    /// Wait up to `timeout` for the next raw event JSON object, including extension events.
+    pub fn next_raw_event(&self, timeout: Duration) -> Result<Option<Value>> {
+        self.connection.next_raw_event(timeout)
+    }
 }
 
+/// High-level DDP 0.1 Provider client (performs `hello` on `connect`).
 #[derive(Clone)]
 pub struct Provider {
     connection: Connection,
+    protocol_minor: u32,
+    features: Vec<String>,
 }
+
 impl Provider {
-    pub fn connect(name: &str, endpoint: Option<&Path>) -> Result<Self> {
-        let connection = Connection::connect(endpoint)?;
-        connection.request(Request::RegisterProvider { name: name.into() })?;
-        Ok(Self { connection })
+    /// Connect to the Provider endpoint via `endpoint.json` (or default) and perform `hello`.
+    pub fn connect(
+        name: impl Into<String>,
+        features: Vec<String>,
+        endpoint: Option<&Path>,
+    ) -> Result<Self> {
+        let connection = Connection::connect(Role::Provider, endpoint)?;
+        Self::from_connection(connection, name, features)
     }
-    pub fn begin(&self, audio: AudioFeatures) -> Result<String> {
-        match self.connection.request(Request::Begin { audio })? {
-            Reply::Started { session } => Ok(session),
-            _ => Err(Error::InvalidResponse),
+
+    /// Connect directly to a Provider socket/pipe path and perform `hello`.
+    pub fn connect_path(
+        name: impl Into<String>,
+        features: Vec<String>,
+        socket_path: &Path,
+    ) -> Result<Self> {
+        let connection = Connection::connect_path(Role::Provider, socket_path)?;
+        Self::from_connection(connection, name, features)
+    }
+
+    /// Complete the Provider `hello` handshake over an existing `Connection`.
+    pub fn from_connection(
+        connection: Connection,
+        name: impl Into<String>,
+        features: Vec<String>,
+    ) -> Result<Self> {
+        let reply: HelloReply = connection.request_typed(&ProviderRequest::Hello {
+            major: PROTOCOL_MAJOR,
+            minor: PROTOCOL_MINOR,
+            name: name.into(),
+            features,
+        })?;
+        if reply.major != PROTOCOL_MAJOR {
+            let _ = connection.close();
+            return Err(Error::InvalidResponse(format!(
+                "unsupported broker major version {}",
+                reply.major
+            )));
         }
+        Ok(Self {
+            connection,
+            protocol_minor: reply.minor,
+            features: reply.features,
+        })
     }
-    pub fn audio(&self, session: &str, frame: AudioFrame) -> Result<()> {
-        self.connection.request(Request::Audio {
-            session: session.into(),
-            frame,
-        })?;
-        Ok(())
+
+    pub fn protocol_minor(&self) -> u32 {
+        self.protocol_minor
     }
-    /// Call after Ready when microphone capture ends, before waiting for ASR.
-    /// Repeated calls keep a slow processing session alive without duplicating
-    /// the application's transition event.
-    pub fn processing(&self, session: &str) -> Result<()> {
-        self.connection.request(Request::Processing {
-            session: session.into(),
-        })?;
-        Ok(())
+
+    pub fn features(&self) -> &[String] {
+        &self.features
     }
-    pub fn complete(&self, session: &str, text: &str, submit: bool) -> Result<()> {
-        self.connection.request(Request::Complete {
-            session: session.into(),
-            transcript: Transcript {
-                text: text.into(),
-                submit,
-            },
-        })?;
-        Ok(())
+
+    pub fn has_feature(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
     }
-    pub fn cancel(&self, session: &str) -> Result<()> {
-        self.connection.request(Request::Cancel {
-            session: session.into(),
-        })?;
-        Ok(())
-    }
-    pub fn next_event(&self, timeout: Duration) -> Result<Option<Event>> {
-        self.connection.next_event(timeout)
-    }
+
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    pub fn close(&self) -> Result<()> {
+        self.connection.close()
+    }
+
+    pub fn begin(&self) -> Result<String> {
+        let reply: BeginReply = self.connection.request_typed(&ProviderRequest::Begin)?;
+        Ok(reply.session)
+    }
+
+    pub fn start_result(
+        &self,
+        session: &str,
+        accepted: bool,
+        message: Option<String>,
+    ) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ProviderRequest::StartResult {
+                session: session.to_string(),
+                accepted,
+                message,
+            })?;
+        Ok(())
+    }
+
+    pub fn visualization(&self, session: &str, frame: VisualizationFrame) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ProviderRequest::Visualization {
+                session: session.to_string(),
+                frame,
+            })?;
+        Ok(())
+    }
+
+    pub fn live_transcript(&self, session: &str, transcript: LiveTranscript) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ProviderRequest::LiveTranscript {
+                session: session.to_string(),
+                transcript,
+            })?;
+        Ok(())
+    }
+
+    pub fn status(&self, session: &str, status: ProviderStatus) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ProviderRequest::Status {
+            session: session.to_string(),
+            status,
+        })?;
+        Ok(())
+    }
+
+    pub fn heartbeat(&self, session: &str) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ProviderRequest::Heartbeat {
+            session: session.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn resolve_end(
+        &self,
+        session: &str,
+        request_id: u64,
+        accepted: bool,
+        code: Option<String>,
+        message: Option<String>,
+    ) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ProviderRequest::ResolveEnd {
+                session: session.to_string(),
+                request_id,
+                accepted,
+                code,
+                message,
+            })?;
+        Ok(())
+    }
+
+    pub fn complete(&self, session: &str, transcript: Transcript) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ProviderRequest::Complete {
+            session: session.to_string(),
+            transcript,
+        })?;
+        Ok(())
+    }
+
+    pub fn cancel(
+        &self,
+        session: &str,
+        code: Option<String>,
+        message: Option<String>,
+    ) -> Result<()> {
+        let _: EmptyOk = self.connection.request_typed(&ProviderRequest::Cancel {
+            session: session.to_string(),
+            code,
+            message,
+        })?;
+        Ok(())
+    }
+
+    /// Wait up to `timeout` for the next DDP 0.1 `ProviderEvent`.
+    ///
+    /// Unrecognized future/extension event names are ignored per RFC §4.2 rule 4.
+    pub fn next_event(&self, timeout: Duration) -> Result<Option<ProviderEvent>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let Some(val) = self.connection.next_raw_event(remaining)? else {
+                return Ok(None);
+            };
+            let name = val
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::InvalidResponse("event missing string 'event' field".into()))?;
+            if !ProviderEvent::is_known_event_name(name) {
+                continue;
+            }
+            let event: ProviderEvent =
+                serde_json::from_value(val).map_err(|e| Error::InvalidResponse(e.to_string()))?;
+            return Ok(Some(event));
+        }
+    }
+
+    /// Wait up to `timeout` for the next raw event JSON object, including extension events.
+    pub fn next_raw_event(&self, timeout: Duration) -> Result<Option<Value>> {
+        self.connection.next_raw_event(timeout)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use dictation_protocol::wire::{
+        encode_error, encode_event, encode_ok, parse_raw_command, read_frame,
+    };
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::AtomicUsize;
+
+    static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_sock_path(label: &str) -> PathBuf {
+        let n = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "ddp-client-test-{}-{}-{n}.sock",
+            std::process::id(),
+            label
+        ))
+    }
+
+    #[test]
+    fn load_endpoint_validates_discovery_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "ddp-ep-test-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ep_path = dir.join("endpoint.json");
+
+        std::fs::write(
+            &ep_path,
+            r#"{"major":0,"minor":1,"transport":"unix","consumer":"/tmp/c.sock","provider":"/tmp/p.sock"}"#,
+        )
+        .unwrap();
+        let ep = load_endpoint(Some(&ep_path)).unwrap();
+        assert_eq!(ep.major, 0);
+        assert_eq!(ep.minor, 1);
+        assert_eq!(ep.transport, Transport::Unix);
+
+        // Duplicate key rejected by strict I-JSON
+        std::fs::write(
+            &ep_path,
+            r#"{"major":0,"major":0,"minor":1,"transport":"unix","consumer":"/tmp/c.sock"}"#,
+        )
+        .unwrap();
+        assert!(load_endpoint(Some(&ep_path)).is_err());
+
+        // Unsupported major rejected
+        std::fs::write(
+            &ep_path,
+            r#"{"major":1,"minor":0,"transport":"unix","consumer":"/tmp/c.sock"}"#,
+        )
+        .unwrap();
+        assert!(load_endpoint(Some(&ep_path)).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn consumer_full_flow_and_forward_compat_events() {
+        let sock = temp_sock_path("consumer");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // 1. hello
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(cmd.op, "hello");
+            let req = cmd.parse_consumer_request().unwrap();
+            assert!(matches!(req, ConsumerRequest::Hello { major: 0, minor: 1, .. }));
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![FEATURE_CONTEXT.into(), FEATURE_END_INTENT.into()],
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // 2. query_active
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(cmd.parse_consumer_request().unwrap(), ConsumerRequest::QueryActive);
+            stream
+                .write_all(&encode_ok(cmd.id, &ActiveStatusReply { active: true }).unwrap())
+                .unwrap();
+
+            // 3. start
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Start { context: Some(_) }
+            ));
+            let snap = SessionSnapshot {
+                session: "s-1".into(),
+                provider: "Mock ASR".into(),
+                features: vec![FEATURE_CONTEXT.into(), FEATURE_END_INTENT.into()],
+                status: SessionStatus::initial_capturing(),
+                latest_transcript: None,
+            };
+            stream.write_all(&encode_ok(cmd.id, &snap).unwrap()).unwrap();
+
+            // 4. context(None) MUST arrive with explicit "context": null
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            assert!(std::str::from_utf8(&frame).unwrap().contains(r#""context":null"#));
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Context {
+                    session: "s-1".into(),
+                    context: None,
+                }
+            );
+            stream.write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap()).unwrap();
+
+            // 5. end -> rejected
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &EndReply {
+                            accepted: false,
+                            code: Some("user_continuing".into()),
+                            message: Some("PTT held".into()),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Emit an unrecognized future event followed by transcript + graceful disconnected
+            stream
+                .write_all(b"{\"event\":\"future_ext_event\",\"data\":123}\n")
+                .unwrap();
+            stream
+                .write_all(
+                    &encode_event(&ConsumerEvent::Transcript {
+                        session: "s-1".into(),
+                        transcript: Transcript {
+                            text: "Hello world.".into(),
+                            submit: false,
+                        },
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // 6. ack
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Ack { applied: true, .. }
+            ));
+            stream.write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap()).unwrap();
+
+            // Graceful broker_shutdown event before closing
+            stream
+                .write_all(
+                    &encode_event(&ConsumerEvent::Disconnected {
+                        code: disconnected_codes::BROKER_SHUTDOWN.into(),
+                        message: Some("bye".into()),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+
+        let consumer = Consumer::connect_path(
+            ApplicationInfo {
+                id: "org.example.app".into(),
+                name: "Example".into(),
+                icon_png: None,
+            },
+            vec![
+                FEATURE_CONTEXT.into(),
+                FEATURE_END_INTENT.into(),
+                FEATURE_VISUALIZATION.into(),
+            ],
+            &sock,
+        )
+        .unwrap();
+
+        assert_eq!(consumer.protocol_minor(), 1);
+        assert!(consumer.has_feature(FEATURE_CONTEXT));
+        assert!(!consumer.has_feature(FEATURE_VISUALIZATION));
+
+        assert!(consumer.query_active().unwrap());
+
+        let snap = consumer
+            .start(Some(DictationContext {
+                field_kind: Some("prompt".into()),
+                before_cursor: Some("Hi ".into()),
+                ..Default::default()
+            }))
+            .unwrap();
+        assert_eq!(snap.session, "s-1");
+
+        consumer.context("s-1", None).unwrap();
+
+        let end = consumer.end("s-1").unwrap();
+        assert!(!end.accepted);
+        assert_eq!(end.code.as_deref(), Some("user_continuing"));
+
+        // Future unknown event skipped automatically; transcript arrives cleanly
+        let ev = consumer.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            ev,
+            ConsumerEvent::Transcript {
+                ref session,
+                ref transcript
+            } if session == "s-1" && transcript.text == "Hello world."
+        ));
+
+        consumer.ack("s-1", true, None).unwrap();
+
+        // Graceful disconnected event precedes Disconnected error
+        let ev = consumer.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            ev,
+            ConsumerEvent::Disconnected { ref code, .. } if code == disconnected_codes::BROKER_SHUTDOWN
+        ));
+        assert!(matches!(
+            consumer.next_event(Duration::from_secs(2)),
+            Err(Error::Disconnected)
+        ));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn abrupt_eof_does_not_fabricate_disconnected_event() {
+        let sock = temp_sock_path("abrupt-eof");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![],
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            // Drop socket abruptly without sending `disconnected` event
+        });
+
+        let provider = Provider::connect_path("CrashTest", vec![], &sock).unwrap();
+        assert!(matches!(
+            provider.next_event(Duration::from_secs(2)),
+            Err(Error::Disconnected)
+        ));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn provider_full_flow_and_out_of_order_replies() {
+        let sock = temp_sock_path("provider");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // hello
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![
+                                FEATURE_VISUALIZATION.into(),
+                                FEATURE_LIVE_TRANSCRIPT.into(),
+                                FEATURE_END_INTENT.into(),
+                                FEATURE_CONTEXT.into(),
+                            ],
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Read two pipelined commands and answer them OUT OF ORDER
+            let f1 = read_frame(&mut reader).unwrap().unwrap();
+            let c1 = parse_raw_command(&f1).unwrap();
+            let f2 = read_frame(&mut reader).unwrap().unwrap();
+            let c2 = parse_raw_command(&f2).unwrap();
+
+            // Reply to c2 first, then c1!
+            let reply_for = |c: &dictation_protocol::wire::RawCommand| match c.op.as_str() {
+                "begin" => encode_ok(c.id, &BeginReply { session: "s-99".into() }).unwrap(),
+                "heartbeat" => encode_error(
+                    c.id,
+                    &ApiError::new(error_codes::UNKNOWN_SESSION, "Unknown session"),
+                )
+                .unwrap(),
+                other => panic!("unexpected op {other}"),
+            };
+            stream.write_all(&reply_for(&c2)).unwrap();
+            stream.write_all(&reply_for(&c1)).unwrap();
+
+            // Emit ProviderEvent::Context(null) and EndRequested
+            stream
+                .write_all(
+                    &encode_event(&ProviderEvent::Context {
+                        session: "s-99".into(),
+                        context: None,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+            stream
+                .write_all(
+                    &encode_event(&ProviderEvent::EndRequested {
+                        session: "s-99".into(),
+                        request_id: 1,
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Expect resolve_end and complete
+            for _ in 0..2 {
+                let f = read_frame(&mut reader).unwrap().unwrap();
+                let c = parse_raw_command(&f).unwrap();
+                c.parse_provider_request().unwrap();
+                stream.write_all(&encode_ok(c.id, &EmptyOk {}).unwrap()).unwrap();
+            }
+        });
+
+        let provider = Provider::connect_path(
+            "Test ASR",
+            vec![
+                FEATURE_VISUALIZATION.into(),
+                FEATURE_LIVE_TRANSCRIPT.into(),
+                FEATURE_END_INTENT.into(),
+                FEATURE_CONTEXT.into(),
+            ],
+            &sock,
+        )
+        .unwrap();
+
+        // Fire two concurrent requests to verify out-of-order id correlation
+        let p1 = provider.clone();
+        let p2 = provider.clone();
+        let t1 = std::thread::spawn(move || p1.begin());
+        let t2 = std::thread::spawn(move || p2.heartbeat("nonexistent"));
+
+        assert_eq!(t1.join().unwrap().unwrap(), "s-99");
+        let err = t2.join().unwrap().unwrap_err();
+        assert!(matches!(err, Error::Broker(ApiError { ref code, .. }) if code == error_codes::UNKNOWN_SESSION));
+
+        let ev1 = provider.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(
+            ev1,
+            ProviderEvent::Context {
+                session: "s-99".into(),
+                context: None,
+            }
+        );
+        let ev2 = provider.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(
+            ev2,
+            ProviderEvent::EndRequested {
+                session: "s-99".into(),
+                request_id: 1,
+            }
+        );
+
+        provider.resolve_end("s-99", 1, true, None, None).unwrap();
+        provider
+            .complete(
+                "s-99",
+                Transcript {
+                    text: "Done".into(),
+                    submit: true,
+                },
+            )
+            .unwrap();
+
+        // Verify request_json round-trip on Connection (already tested via server exit)
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn connection_request_json_and_next_event_json() {
+        let sock = temp_sock_path("json-ffi");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let f = read_frame(&mut reader).unwrap().unwrap();
+            let c = parse_raw_command(&f).unwrap();
+            stream
+                .write_all(&encode_ok(c.id, &ActiveStatusReply { active: false }).unwrap())
+                .unwrap();
+            stream
+                .write_all(&encode_event(&ConsumerEvent::ActiveCleared).unwrap())
+                .unwrap();
+        });
+
+        let conn = Connection::connect_path(Role::Consumer, &sock).unwrap();
+        let reply = conn.request_json(r#"{"op":"query_active"}"#).unwrap();
+        let v: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(v["active"], false);
+
+        let ev = conn.next_event_json(2000).unwrap().unwrap();
+        let v: Value = serde_json::from_str(&ev).unwrap();
+        assert_eq!(v["event"], "active_cleared");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn close_unblocks_inflight_request_and_missing_role_errors() {
+        // Missing role endpoint check
+        let dir = std::env::temp_dir().join(format!(
+            "ddp-role-test-{}-{}",
+            std::process::id(),
+            TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ep_path = dir.join("endpoint.json");
+        std::fs::write(
+            &ep_path,
+            r#"{"major":0,"minor":1,"transport":"unix","consumer":"/tmp/only-consumer.sock"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Connection::connect(Role::Provider, Some(&ep_path)),
+            Err(Error::MissingRoleEndpoint(Role::Provider))
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Close unblocks an in-flight request immediately
+        let sock = temp_sock_path("close-unblock");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            // Hold stream open without replying until client closes
+            std::thread::sleep(Duration::from_millis(400));
+        });
+
+        let conn = Connection::connect_path(Role::Consumer, &sock).unwrap();
+        let closer = conn.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            let _ = closer.close();
+        });
+
+        let start = Instant::now();
+        let res = conn.request_json(r#"{"op":"query_active"}"#);
+        assert!(matches!(res, Err(Error::Disconnected)));
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 }

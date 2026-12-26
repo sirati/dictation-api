@@ -10,7 +10,8 @@
 export declare const __napiBindingTarget: 'native' | 'wasm32-wasi' | 'wasm32-wasip1'
 
 export declare class BrokerConnection {
-  constructor(endpoint?: string | undefined | null)
+  constructor(role: string, endpoint?: string | undefined | null)
+  static connectPath(role: string, socketPath: string): BrokerConnection
   request(json: string): Promise<string>
   nextEvent(timeoutMs: number): Promise<string | null>
   close(): void

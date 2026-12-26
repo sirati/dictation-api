@@ -1,28 +1,80 @@
-import type { Application, AudioFeatures, AudioFrame, Event, Reply, Request } from '../generated/protocol.js';
-export type { Application, AudioFeatures, AudioFrame, Event, Reply, Request, Transcript } from '../generated/protocol.js';
-/** Both roles use independent connections. Run one event consumer per connection. */
+import type { ApplicationInfo, ConsumerEvent, DictationContext, EndReply, LiveTranscript, ProviderEvent, ProviderStatus, Role, SessionSnapshot, Transcript, VisualizationFrame } from '../generated/protocol.js';
+export type { ActiveStatusReply, ApiError, ApplicationInfo, BeginReply, ConsumerCommand, ConsumerEvent, ConsumerReply, ConsumerRequest, DictationContext, DisconnectedEvent, EmptyOk, EndReply, EndedEvent, Endpoint, ErrorResponse, HelloReply, LiveTranscript, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest, ProviderStatus, Role, SessionPhase, SessionSnapshot, SessionStatus, Transcript, Transport, VisualizationFrame, } from '../generated/protocol.js';
+export declare const PROTOCOL_MAJOR: 0;
+export declare const PROTOCOL_MINOR: 1;
+export declare const CORE_FEATURES: readonly ["visualization", "live_transcript", "end_intent", "context"];
+export declare class DictationError extends Error {
+    readonly code: string;
+    constructor(code: string, message: string);
+}
+export declare class DictationApiError extends DictationError {
+    readonly brokerMessage: string;
+    constructor(code: string, brokerMessage: string);
+}
+export declare class DictationDisconnectedError extends DictationError {
+    constructor(message?: string);
+}
+export declare class DictationTimeoutError extends DictationError {
+    constructor(message?: string);
+}
+export declare function isDictationApiError(err: unknown): err is DictationApiError;
+export declare function parseNativeError(err: unknown): Error;
+export interface ConnectOptions {
+    endpoint?: string;
+    socketPath?: string;
+    features?: readonly string[];
+}
+/** Low-level local IPC connection to the Broker's Consumer or Provider endpoint. */
 export declare class Connection {
-    private connection;
-    private closed;
-    constructor(endpoint?: string);
-    request(request: Request): Promise<Reply>;
-    nextEvent(timeoutMs?: number): Promise<Event | null>;
-    events(): AsyncGenerator<Event>;
+    private readonly connection;
+    protected closed: boolean;
+    constructor(role: Role, options?: {
+        endpoint?: string;
+        socketPath?: string;
+    } | string);
+    request<T = Record<string, unknown>>(request: Record<string, unknown>): Promise<T>;
+    nextRawEvent(timeoutMs?: number): Promise<Record<string, unknown> | null>;
     close(): void;
 }
-export declare class Client extends Connection {
-    static connect(application: Application, endpoint?: string): Promise<Client>;
-    activate(): Promise<number>;
-    deactivate(activation: number): Promise<void>;
-    respond(session: string, accept: boolean, audio?: AudioFeatures): Promise<void>;
-    acknowledge(session: string, applied: boolean, error?: string | null): Promise<void>;
-    cancel(session: string): Promise<void>;
+/** High-level DDP 0.1 Consumer client (performs `hello` on `connect`). */
+export declare class Consumer extends Connection {
+    private _protocolMinor;
+    private _features;
+    protected constructor(options?: ConnectOptions);
+    get protocolMinor(): number;
+    get features(): readonly string[];
+    static connect(application: ApplicationInfo, options?: ConnectOptions): Promise<Consumer>;
+    hasFeature(feature: string): boolean;
+    start(context?: DictationContext | null): Promise<SessionSnapshot>;
+    accept(session: string, context?: DictationContext | null): Promise<SessionSnapshot>;
+    decline(session: string): Promise<void>;
+    queryActive(): Promise<boolean>;
+    claim(context?: DictationContext | null): Promise<SessionSnapshot>;
+    context(session: string, context: DictationContext | null): Promise<void>;
+    end(session: string): Promise<EndReply>;
+    ack(session: string, applied: boolean, message?: string | null): Promise<void>;
+    cancel(session: string, code?: string | null, message?: string | null): Promise<void>;
+    nextEvent(timeoutMs?: number): Promise<ConsumerEvent | null>;
+    events(): AsyncGenerator<ConsumerEvent>;
 }
+/** High-level DDP 0.1 Provider client (performs `hello` on `connect`). */
 export declare class Provider extends Connection {
-    static connect(name: string, endpoint?: string): Promise<Provider>;
-    begin(audio?: AudioFeatures): Promise<string>;
-    audio(session: string, frame: AudioFrame): Promise<void>;
-    processing(session: string): Promise<void>;
-    complete(session: string, text: string, submit?: boolean): Promise<void>;
-    cancel(session: string): Promise<void>;
+    private _protocolMinor;
+    private _features;
+    protected constructor(options?: ConnectOptions);
+    get protocolMinor(): number;
+    get features(): readonly string[];
+    static connect(name: string, options?: ConnectOptions): Promise<Provider>;
+    hasFeature(feature: string): boolean;
+    begin(): Promise<string>;
+    startResult(session: string, accepted: boolean, message?: string | null): Promise<void>;
+    visualization(session: string, frame: VisualizationFrame): Promise<void>;
+    liveTranscript(session: string, transcript: LiveTranscript): Promise<void>;
+    status(session: string, status: ProviderStatus): Promise<void>;
+    heartbeat(session: string): Promise<void>;
+    resolveEnd(session: string, requestId: number, accepted: boolean, code?: string | null, message?: string | null): Promise<void>;
+    complete(session: string, transcript: Transcript): Promise<void>;
+    cancel(session: string, code?: string | null, message?: string | null): Promise<void>;
+    nextEvent(timeoutMs?: number): Promise<ProviderEvent | null>;
+    events(): AsyncGenerator<ProviderEvent>;
 }

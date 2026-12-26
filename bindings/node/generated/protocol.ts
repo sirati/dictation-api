@@ -1,19 +1,42 @@
-// Generated from dictation-protocol by ts-rs. Do not edit.
-export type Application = { id: string, name: string, 
-/**
- * A data URL or an absolute icon filename. Consumers must not execute SVG markup.
- */
-icon: string | null, process_id: number, };
-export type AudioFeatures = { level: boolean, spectrum: boolean, };
-export type AudioFrame = { level: number | null, 
-/**
- * Normalized magnitudes, ordered from low to high frequency.
- */
-spectrum: Array<number> | null, };
+// Generated from dictation-protocol (DDP 0.1) by ts-rs. Do not edit.
+export type Transport = "unix" | "named_pipe";
+export type Role = "consumer" | "provider";
+export type Endpoint = { major: number, minor: number, transport: Transport, consumer?: string | null, provider?: string | null, };
+export type ApplicationInfo = { id: string, name: string, icon_png?: string | null, };
+export type VisualizationFrame = { level: number, bands?: Array<number> | null, };
+export type LiveTranscript = { revision: number, stable: string, tentative: string, };
+export type SessionPhase = "capturing" | "processing";
+export type ProviderStatus = { phase: SessionPhase, state: string, code?: string | null, retry_after_ms?: number | null, message?: string | null, };
+export type SessionStatus = { phase: SessionPhase, state: string, stalled: boolean, code?: string | null, retry_after_ms?: number | null, message?: string | null, };
 export type Transcript = { text: string, submit: boolean, };
-export type Request = { "op": "register_client", application: Application, processing: boolean, } | { "op": "register_provider", name: string, } | { "op": "activate" } | { "op": "deactivate", activation: number, } | { "op": "begin", audio: AudioFeatures, } | { "op": "respond", session: string, accept: boolean, audio: AudioFeatures, } | { "op": "audio", session: string, frame: AudioFrame, } | { "op": "processing", session: string, } | { "op": "complete", session: string, transcript: Transcript, } | { "op": "acknowledge", session: string, applied: boolean, error: string | null, } | { "op": "cancel", session: string, } | { "op": "ping" };
-export type Reply = { "kind": "registered", connection: string, } | { "kind": "activated", activation: number, } | { "kind": "started", session: string, } | { "kind": "ok" };
-export type Event = { "kind": "offer", session: string, provider: string, audio: AudioFeatures, } | { "kind": "ready", session: string, application: Application | null, audio: AudioFeatures, } | { "kind": "audio", session: string, frame: AudioFrame, } | { "kind": "processing", session: string, } | { "kind": "transcript", session: string, transcript: Transcript, } | { "kind": "finished", session: string, applied: boolean, error: string | null, } | { "kind": "cancelled", session: string, reason: string, } | { "kind": "disconnected", reason: string, };
+export type DictationContext = { field_kind?: string | null, location?: string | null, before_cursor?: string | null, selected?: string | null, after_cursor?: string | null, surrounding?: string | null, vocabulary?: Array<string> | null, };
 export type ApiError = { code: string, message: string, };
-export type Command = { id: number, request: Request, };
-export type Message = { "type": "response", id: number, reply: Reply | null, error: ApiError | null, } | { "type": "event", event: Event, };
+export type HelloReply = { major: number, minor: number, features: Array<string>, };
+export type EmptyOk = Record<string, never>;
+export type ErrorResponse = { id: number, error: ApiError, };
+export type EndedEvent = { session: string, code: string, message?: string | null, };
+export type DisconnectedEvent = { code: string, message?: string | null, };
+export type SessionSnapshot = { session: string, provider: string, features: Array<string>, status: SessionStatus, latest_transcript?: LiveTranscript | null, };
+export type ActiveStatusReply = { active: boolean, };
+export type EndReply = { accepted: boolean, code?: string | null, message?: string | null, };
+export type ConsumerRequest = { "op": "hello", major: number, minor: number, application: ApplicationInfo, features?: Array<string>, } | { "op": "start", context?: DictationContext | null, } | { "op": "accept", session: string, context?: DictationContext | null, } | { "op": "decline", session: string, } | { "op": "query_active" } | { "op": "claim", context?: DictationContext | null, } | { "op": "context", session: string, 
+/**
+ * Required on the wire even when `null` (clears context).
+ */
+context: DictationContext | null, } | { "op": "end", session: string, } | { "op": "ack", session: string, applied: boolean, message?: string | null, } | { "op": "cancel", session: string, code?: string | null, message?: string | null, };
+export type ConsumerCommand = { id: number, } & ({ "op": "hello", major: number, minor: number, application: ApplicationInfo, features?: Array<string>, } | { "op": "start", context?: DictationContext | null, } | { "op": "accept", session: string, context?: DictationContext | null, } | { "op": "decline", session: string, } | { "op": "query_active" } | { "op": "claim", context?: DictationContext | null, } | { "op": "context", session: string, 
+/**
+ * Required on the wire even when `null` (clears context).
+ */
+context: DictationContext | null, } | { "op": "end", session: string, } | { "op": "ack", session: string, applied: boolean, message?: string | null, } | { "op": "cancel", session: string, code?: string | null, message?: string | null, });
+export type ConsumerReply = HelloReply | SessionSnapshot | ActiveStatusReply | EndReply | EmptyOk;
+export type ConsumerEvent = { "event": "offer", session: string, provider: string, features: Array<string>, } | { "event": "visualization", session: string, frame: VisualizationFrame, } | { "event": "live_transcript", session: string, transcript: LiveTranscript, } | { "event": "status", session: string, status: SessionStatus, } | { "event": "transcript", session: string, transcript: Transcript, } | { "event": "ended", session: string, code: string, message?: string | null, } | { "event": "active_cleared" } | { "event": "disconnected", code: string, message?: string | null, };
+export type BeginReply = { session: string, };
+export type ProviderRequest = { "op": "hello", major: number, minor: number, name: string, features?: Array<string>, } | { "op": "begin" } | { "op": "start_result", session: string, accepted: boolean, message?: string | null, } | { "op": "visualization", session: string, frame: VisualizationFrame, } | { "op": "live_transcript", session: string, transcript: LiveTranscript, } | { "op": "status", session: string, status: ProviderStatus, } | { "op": "heartbeat", session: string, } | { "op": "resolve_end", session: string, request_id: number, accepted: boolean, code?: string | null, message?: string | null, } | { "op": "complete", session: string, transcript: Transcript, } | { "op": "cancel", session: string, code?: string | null, message?: string | null, };
+export type ProviderCommand = { id: number, } & ({ "op": "hello", major: number, minor: number, name: string, features?: Array<string>, } | { "op": "begin" } | { "op": "start_result", session: string, accepted: boolean, message?: string | null, } | { "op": "visualization", session: string, frame: VisualizationFrame, } | { "op": "live_transcript", session: string, transcript: LiveTranscript, } | { "op": "status", session: string, status: ProviderStatus, } | { "op": "heartbeat", session: string, } | { "op": "resolve_end", session: string, request_id: number, accepted: boolean, code?: string | null, message?: string | null, } | { "op": "complete", session: string, transcript: Transcript, } | { "op": "cancel", session: string, code?: string | null, message?: string | null, });
+export type ProviderReply = HelloReply | BeginReply | EmptyOk;
+export type ProviderEvent = { "event": "start_session", session: string, captured: boolean, target?: ApplicationInfo | null, context?: DictationContext | null, features: Array<string>, } | { "event": "target_updated", session: string, captured: boolean, target?: ApplicationInfo | null, context?: DictationContext | null, features: Array<string>, } | { "event": "context", session: string, 
+/**
+ * Required on the wire even when `null` (clears context).
+ */
+context: DictationContext | null, } | { "event": "end_requested", session: string, request_id: number, } | { "event": "finished", session: string, applied: boolean, message?: string | null, } | { "event": "ended", session: string, code: string, message?: string | null, } | { "event": "disconnected", code: string, message?: string | null, };

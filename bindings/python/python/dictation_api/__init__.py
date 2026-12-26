@@ -1,48 +1,415 @@
-"""Two-sided dictation SDK. Blocking operations release Python's GIL."""
+"""Two-sided DDP 0.1 dictation SDK. Blocking operations release Python's GIL."""
+
 import json
+import time
+
 from ._native import BrokerConnection
 
+PROTOCOL_MAJOR = 0
+PROTOCOL_MINOR = 1
+CORE_FEATURES = ("visualization", "live_transcript", "end_intent", "context")
+
+_API_ERROR_PREFIX = "DDP_API_ERROR:"
+_DISCONNECTED_PREFIX = "DDP_DISCONNECTED:"
+_TIMEOUT_PREFIX = "DDP_TIMEOUT:"
+
+_CONSUMER_EVENTS = frozenset({
+    "offer",
+    "visualization",
+    "live_transcript",
+    "status",
+    "transcript",
+    "ended",
+    "active_cleared",
+    "disconnected",
+})
+
+_PROVIDER_EVENTS = frozenset({
+    "start_session",
+    "target_updated",
+    "context",
+    "end_requested",
+    "finished",
+    "ended",
+    "disconnected",
+})
+
+
+class DictationError(Exception):
+    """Base exception for DDP 0.1 client errors."""
+
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class DictationBrokerError(DictationError):
+    """Structured Broker ApiError with machine-readable code."""
+
+    def __init__(self, code, message):
+        super().__init__(code, f"{code}: {message}")
+        self.message = message
+        self.broker_message = message
+
+
+class DictationDisconnectedError(DictationError):
+    """Raised when the Broker connection closes unexpectedly."""
+
+    def __init__(self, message="broker disconnected"):
+        super().__init__("disconnected", message)
+
+
+class DictationTimeoutError(DictationError):
+    """Raised when a Broker request times out."""
+
+    def __init__(self, message="broker request timed out"):
+        super().__init__("timeout", message)
+
+
+def _convert_native_error(exc):
+    raw = str(exc)
+    if raw.startswith(_API_ERROR_PREFIX):
+        payload = raw[len(_API_ERROR_PREFIX):]
+        try:
+            data = json.loads(payload)
+            if (
+                isinstance(data, dict)
+                and isinstance(data.get("code"), str)
+                and isinstance(data.get("message"), str)
+            ):
+                return DictationBrokerError(data["code"], data["message"])
+        except ValueError:
+            pass
+        return DictationError("api_error", payload or raw)
+    if raw.startswith(_DISCONNECTED_PREFIX):
+        detail = raw[len(_DISCONNECTED_PREFIX):].strip()
+        return DictationDisconnectedError(detail or "broker disconnected")
+    if raw.startswith(_TIMEOUT_PREFIX):
+        detail = raw[len(_TIMEOUT_PREFIX):].strip()
+        return DictationTimeoutError(detail or "broker request timed out")
+    return DictationError("native_error", raw)
+
+
 class Connection:
-    def __init__(self, endpoint=None):
-        self._connection = BrokerConnection(endpoint)
+    """Low-level local IPC connection to the Broker's Consumer or Provider endpoint."""
+
+    def __init__(self, role, endpoint=None, *, socket_path=None):
+        self._role = role
+        self._closed = False
+        try:
+            if socket_path is not None:
+                self._connection = BrokerConnection.connect_path(role, str(socket_path))
+            else:
+                ep = None if endpoint is None else str(endpoint)
+                self._connection = BrokerConnection(role, ep)
+        except RuntimeError as exc:
+            raise _convert_native_error(exc) from None
+
+    @property
+    def role(self):
+        return self._role
+
+    def request_raw(self, payload):
+        try:
+            reply = self._connection.request(json.dumps(payload))
+            return json.loads(reply)
+        except RuntimeError as exc:
+            raise _convert_native_error(exc) from None
+
     def request(self, **request):
-        return json.loads(self._connection.request(json.dumps(request)))
-    def next_event(self, timeout_ms=1000):
-        event = self._connection.next_event(timeout_ms)
+        return self.request_raw(request)
+
+    def next_raw_event(self, timeout_ms=1000):
+        clamped = max(0, min(0xFFFFFFFF, int(timeout_ms)))
+        try:
+            event = self._connection.next_event(clamped)
+        except RuntimeError as exc:
+            raise _convert_native_error(exc) from None
         return None if event is None else json.loads(event)
+
+    def next_event(self, timeout_ms=1000):
+        return self.next_raw_event(timeout_ms)
+
     def close(self):
+        self._closed = True
         self._connection.close()
+
     def __enter__(self):
         return self
+
     def __exit__(self, *_):
         self.close()
 
-class Client(Connection):
-    def __init__(self, application, endpoint=None):
-        super().__init__(endpoint)
-        self.request(op="register_client", application=application, processing=True)
-    def activate(self):
-        return self.request(op="activate")["activation"]
-    def deactivate(self, activation):
-        self.request(op="deactivate", activation=activation)
-    def respond(self, session, accept, *, level=False, spectrum=False):
-        self.request(op="respond", session=session, accept=accept, audio=dict(level=level, spectrum=spectrum))
-    def acknowledge(self, session, applied, error=None):
-        self.request(op="acknowledge", session=session, applied=applied, error=error)
-    def cancel(self, session):
-        self.request(op="cancel", session=session)
+
+class Consumer(Connection):
+    """High-level DDP 0.1 Consumer client (performs `hello` on initialization)."""
+
+    def __init__(self, application, endpoint=None, *, features=None, socket_path=None):
+        super().__init__("consumer", endpoint=endpoint, socket_path=socket_path)
+        self.protocol_minor = 0
+        self.features = ()
+        try:
+            req = {
+                "op": "hello",
+                "major": PROTOCOL_MAJOR,
+                "minor": PROTOCOL_MINOR,
+                "application": application,
+            }
+            if features:
+                req["features"] = list(features)
+            reply = self.request_raw(req)
+            if reply.get("major") != PROTOCOL_MAJOR:
+                raise DictationError(
+                    "unsupported_version",
+                    f"unsupported broker major version {reply.get('major')}",
+                )
+            self.protocol_minor = int(reply["minor"])
+            self.features = tuple(reply["features"])
+        except Exception:
+            self.close()
+            raise
+
+    @classmethod
+    def connect(cls, application, endpoint=None, *, features=None, socket_path=None):
+        return cls(application, endpoint=endpoint, features=features, socket_path=socket_path)
+
+    def has_feature(self, feature):
+        return feature in self.features
+
+    def start(self, context=None):
+        payload = {"op": "start"}
+        if context is not None:
+            payload["context"] = context
+        return self.request_raw(payload)
+
+    def accept(self, session, context=None):
+        payload = {"op": "accept", "session": session}
+        if context is not None:
+            payload["context"] = context
+        return self.request_raw(payload)
+
+    def decline(self, session):
+        self.request_raw({"op": "decline", "session": session})
+
+    def query_active(self):
+        return bool(self.request_raw({"op": "query_active"})["active"])
+
+    def claim(self, context=None):
+        payload = {"op": "claim"}
+        if context is not None:
+            payload["context"] = context
+        return self.request_raw(payload)
+
+    def context(self, session, context):
+        self.request_raw({"op": "context", "session": session, "context": context})
+
+    def end(self, session):
+        return self.request_raw({"op": "end", "session": session})
+
+    def ack(self, session, applied, message=None):
+        payload = {"op": "ack", "session": session, "applied": bool(applied)}
+        if message is not None:
+            payload["message"] = message
+        self.request_raw(payload)
+
+    def cancel(self, session, code=None, message=None):
+        payload = {"op": "cancel", "session": session}
+        if code is not None:
+            payload["code"] = code
+        if message is not None:
+            payload["message"] = message
+        self.request_raw(payload)
+
+    def next_event(self, timeout_ms=1000):
+        deadline = time.monotonic() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+            event = self.next_raw_event(remaining_ms)
+            if event is None:
+                return None
+            name = event.get("event")
+            if not isinstance(name, str):
+                raise DictationError("invalid_response", "event missing string 'event' field")
+            if name not in _CONSUMER_EVENTS:
+                continue
+            return event
+
+    def events(self, timeout_ms=1000):
+        while not self._closed:
+            try:
+                event = self.next_event(timeout_ms)
+            except DictationDisconnectedError:
+                if self._closed:
+                    return
+                raise
+            if event is None:
+                continue
+            yield event
+            if event.get("event") == "disconnected":
+                return
+
 
 class Provider(Connection):
-    def __init__(self, name, endpoint=None):
-        super().__init__(endpoint)
-        self.request(op="register_provider", name=name)
-    def begin(self, *, level=False, spectrum=False):
-        return self.request(op="begin", audio=dict(level=level, spectrum=spectrum))["session"]
-    def audio(self, session, *, level=None, spectrum=None):
-        self.request(op="audio", session=session, frame=dict(level=level, spectrum=spectrum))
-    def complete(self, session, text, submit=False):
-        self.request(op="complete", session=session, transcript=dict(text=text, submit=submit))
-    def processing(self, session):
-        self.request(op="processing", session=session)
-    def cancel(self, session):
-        self.request(op="cancel", session=session)
+    """High-level DDP 0.1 Provider client (performs `hello` on initialization)."""
+
+    def __init__(self, name, endpoint=None, *, features=None, socket_path=None):
+        super().__init__("provider", endpoint=endpoint, socket_path=socket_path)
+        self.protocol_minor = 0
+        self.features = ()
+        try:
+            req = {
+                "op": "hello",
+                "major": PROTOCOL_MAJOR,
+                "minor": PROTOCOL_MINOR,
+                "name": name,
+            }
+            if features:
+                req["features"] = list(features)
+            reply = self.request_raw(req)
+            if reply.get("major") != PROTOCOL_MAJOR:
+                raise DictationError(
+                    "unsupported_version",
+                    f"unsupported broker major version {reply.get('major')}",
+                )
+            self.protocol_minor = int(reply["minor"])
+            self.features = tuple(reply["features"])
+        except Exception:
+            self.close()
+            raise
+
+    @classmethod
+    def connect(cls, name, endpoint=None, *, features=None, socket_path=None):
+        return cls(name, endpoint=endpoint, features=features, socket_path=socket_path)
+
+    def has_feature(self, feature):
+        return feature in self.features
+
+    def begin(self):
+        return self.request_raw({"op": "begin"})["session"]
+
+    def start_result(self, session, accepted, message=None):
+        payload = {"op": "start_result", "session": session, "accepted": bool(accepted)}
+        if message is not None:
+            payload["message"] = message
+        self.request_raw(payload)
+
+    def visualization(self, session, frame=None, *, level=None, bands=None):
+        if frame is None:
+            if level is None:
+                raise ValueError("visualization requires either frame or level")
+            frame = {"level": level}
+            if bands is not None:
+                frame["bands"] = list(bands)
+        self.request_raw({"op": "visualization", "session": session, "frame": frame})
+
+    def live_transcript(self, session, transcript=None, *, revision=None, stable="", tentative=""):
+        if transcript is None:
+            if revision is None:
+                raise ValueError("live_transcript requires either transcript or revision")
+            transcript = {
+                "revision": revision,
+                "stable": stable,
+                "tentative": tentative,
+            }
+        self.request_raw({"op": "live_transcript", "session": session, "transcript": transcript})
+
+    def status(
+        self,
+        session,
+        status=None,
+        *,
+        phase=None,
+        state=None,
+        code=None,
+        retry_after_ms=None,
+        message=None,
+    ):
+        if status is None:
+            if phase is None or state is None:
+                raise ValueError("status requires either status dict or phase and state")
+            status = {"phase": phase, "state": state}
+            if code is not None:
+                status["code"] = code
+            if retry_after_ms is not None:
+                status["retry_after_ms"] = retry_after_ms
+            if message is not None:
+                status["message"] = message
+        self.request_raw({"op": "status", "session": session, "status": status})
+
+    def heartbeat(self, session):
+        self.request_raw({"op": "heartbeat", "session": session})
+
+    def resolve_end(self, session, request_id, accepted, code=None, message=None):
+        payload = {
+            "op": "resolve_end",
+            "session": session,
+            "request_id": request_id,
+            "accepted": bool(accepted),
+        }
+        if code is not None:
+            payload["code"] = code
+        if message is not None:
+            payload["message"] = message
+        self.request_raw(payload)
+
+    def complete(self, session, transcript=None, submit=False, *, text=None):
+        if isinstance(transcript, dict):
+            payload_transcript = transcript
+        else:
+            actual_text = transcript if isinstance(transcript, str) else text
+            if actual_text is None:
+                raise ValueError("complete requires a transcript dict or text string")
+            payload_transcript = {"text": actual_text, "submit": bool(submit)}
+        self.request_raw(
+            {"op": "complete", "session": session, "transcript": payload_transcript}
+        )
+
+    def cancel(self, session, code=None, message=None):
+        payload = {"op": "cancel", "session": session}
+        if code is not None:
+            payload["code"] = code
+        if message is not None:
+            payload["message"] = message
+        self.request_raw(payload)
+
+    def next_event(self, timeout_ms=1000):
+        deadline = time.monotonic() + max(0.0, float(timeout_ms) / 1000.0)
+        while True:
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000.0))
+            event = self.next_raw_event(remaining_ms)
+            if event is None:
+                return None
+            name = event.get("event")
+            if not isinstance(name, str):
+                raise DictationError("invalid_response", "event missing string 'event' field")
+            if name not in _PROVIDER_EVENTS:
+                continue
+            return event
+
+    def events(self, timeout_ms=1000):
+        while not self._closed:
+            try:
+                event = self.next_event(timeout_ms)
+            except DictationDisconnectedError:
+                if self._closed:
+                    return
+                raise
+            if event is None:
+                continue
+            yield event
+            if event.get("event") == "disconnected":
+                return
+
+
+__all__ = [
+    "PROTOCOL_MAJOR",
+    "PROTOCOL_MINOR",
+    "CORE_FEATURES",
+    "DictationError",
+    "DictationBrokerError",
+    "DictationDisconnectedError",
+    "DictationTimeoutError",
+    "Connection",
+    "Consumer",
+    "Provider",
+]

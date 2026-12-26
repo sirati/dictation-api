@@ -1,70 +1,408 @@
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const native = require('../../native.cjs');
-const noAudio = { level: false, spectrum: false };
-/** Both roles use independent connections. Run one event consumer per connection. */
+export const PROTOCOL_MAJOR = 0;
+export const PROTOCOL_MINOR = 1;
+export const CORE_FEATURES = [
+    'visualization',
+    'live_transcript',
+    'end_intent',
+    'context',
+];
+const API_ERROR_PREFIX = 'DDP_API_ERROR:';
+const DISCONNECTED_PREFIX = 'DDP_DISCONNECTED:';
+const TIMEOUT_PREFIX = 'DDP_TIMEOUT:';
+const CONSUMER_EVENT_NAMES = new Set([
+    'offer',
+    'visualization',
+    'live_transcript',
+    'status',
+    'transcript',
+    'ended',
+    'active_cleared',
+    'disconnected',
+]);
+const PROVIDER_EVENT_NAMES = new Set([
+    'start_session',
+    'target_updated',
+    'context',
+    'end_requested',
+    'finished',
+    'ended',
+    'disconnected',
+]);
+export class DictationError extends Error {
+    code;
+    constructor(code, message) {
+        super(message);
+        this.name = 'DictationError';
+        this.code = code;
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+export class DictationApiError extends DictationError {
+    brokerMessage;
+    constructor(code, brokerMessage) {
+        super(code, `${code}: ${brokerMessage}`);
+        this.name = 'DictationApiError';
+        this.brokerMessage = brokerMessage;
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+export class DictationDisconnectedError extends DictationError {
+    constructor(message = 'broker disconnected') {
+        super('disconnected', message);
+        this.name = 'DictationDisconnectedError';
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+export class DictationTimeoutError extends DictationError {
+    constructor(message = 'broker request timed out') {
+        super('timeout', message);
+        this.name = 'DictationTimeoutError';
+        Object.setPrototypeOf(this, new.target.prototype);
+    }
+}
+export function isDictationApiError(err) {
+    return err instanceof DictationApiError;
+}
+export function parseNativeError(err) {
+    if (err instanceof DictationError) {
+        return err;
+    }
+    const rawMessage = err instanceof Error
+        ? err.message
+        : typeof err === 'string'
+            ? err
+            : String(err);
+    if (rawMessage.startsWith(API_ERROR_PREFIX)) {
+        const jsonPart = rawMessage.slice(API_ERROR_PREFIX.length);
+        try {
+            const parsed = JSON.parse(jsonPart);
+            if (typeof parsed.code === 'string' && typeof parsed.message === 'string') {
+                return new DictationApiError(parsed.code, parsed.message);
+            }
+        }
+        catch {
+            // Fall through to generic DictationError when payload is not valid JSON.
+        }
+        return new DictationError('api_error', jsonPart || rawMessage);
+    }
+    if (rawMessage.startsWith(DISCONNECTED_PREFIX)) {
+        const detail = rawMessage.slice(DISCONNECTED_PREFIX.length).trim();
+        return new DictationDisconnectedError(detail || 'broker disconnected');
+    }
+    if (rawMessage.startsWith(TIMEOUT_PREFIX)) {
+        const detail = rawMessage.slice(TIMEOUT_PREFIX.length).trim();
+        return new DictationTimeoutError(detail || 'broker request timed out');
+    }
+    return err instanceof Error ? err : new DictationError('native_error', rawMessage);
+}
+/** Low-level local IPC connection to the Broker's Consumer or Provider endpoint. */
 export class Connection {
     connection;
     closed = false;
-    constructor(endpoint) { this.connection = new native.BrokerConnection(endpoint); }
-    async request(request) { return JSON.parse(await this.connection.request(JSON.stringify(request))); }
+    constructor(role, options) {
+        try {
+            if (typeof options === 'string') {
+                this.connection = new native.BrokerConnection(role, options);
+            }
+            else if (options?.socketPath !== undefined) {
+                this.connection = native.BrokerConnection.connectPath(role, options.socketPath);
+            }
+            else {
+                this.connection = new native.BrokerConnection(role, options?.endpoint);
+            }
+        }
+        catch (err) {
+            throw parseNativeError(err);
+        }
+    }
+    async request(request) {
+        try {
+            const raw = await this.connection.request(JSON.stringify(request));
+            return JSON.parse(raw);
+        }
+        catch (err) {
+            throw parseNativeError(err);
+        }
+    }
+    async nextRawEvent(timeoutMs = 1000) {
+        try {
+            const clamped = Math.max(0, Math.min(0xffffffff, Math.floor(timeoutMs)));
+            const raw = await this.connection.nextEvent(clamped);
+            return raw == null ? null : JSON.parse(raw);
+        }
+        catch (err) {
+            throw parseNativeError(err);
+        }
+    }
+    close() {
+        this.closed = true;
+        this.connection.close();
+    }
+}
+/** High-level DDP 0.1 Consumer client (performs `hello` on `connect`). */
+export class Consumer extends Connection {
+    _protocolMinor = 0;
+    _features = [];
+    constructor(options) {
+        super('consumer', options);
+    }
+    get protocolMinor() {
+        return this._protocolMinor;
+    }
+    get features() {
+        return this._features;
+    }
+    static async connect(application, options) {
+        const consumer = new Consumer(options);
+        try {
+            const req = {
+                op: 'hello',
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                application,
+            };
+            if (options?.features && options.features.length > 0) {
+                req.features = [...options.features];
+            }
+            const reply = await consumer.request(req);
+            if (reply.major !== PROTOCOL_MAJOR) {
+                throw new DictationError('unsupported_version', `unsupported broker major version ${reply.major}`);
+            }
+            consumer._protocolMinor = reply.minor;
+            consumer._features = Object.freeze([...reply.features]);
+            return consumer;
+        }
+        catch (err) {
+            consumer.close();
+            throw err;
+        }
+    }
+    hasFeature(feature) {
+        return this._features.includes(feature);
+    }
+    async start(context) {
+        const req = { op: 'start' };
+        if (context !== undefined) {
+            req.context = context;
+        }
+        return this.request(req);
+    }
+    async accept(session, context) {
+        const req = { op: 'accept', session };
+        if (context !== undefined) {
+            req.context = context;
+        }
+        return this.request(req);
+    }
+    async decline(session) {
+        await this.request({ op: 'decline', session });
+    }
+    async queryActive() {
+        const reply = await this.request({ op: 'query_active' });
+        return reply.active;
+    }
+    async claim(context) {
+        const req = { op: 'claim' };
+        if (context !== undefined) {
+            req.context = context;
+        }
+        return this.request(req);
+    }
+    async context(session, context) {
+        await this.request({ op: 'context', session, context: context ?? null });
+    }
+    async end(session) {
+        return this.request({ op: 'end', session });
+    }
+    async ack(session, applied, message) {
+        const req = { op: 'ack', session, applied };
+        if (message !== undefined) {
+            req.message = message;
+        }
+        await this.request(req);
+    }
+    async cancel(session, code, message) {
+        const req = { op: 'cancel', session };
+        if (code !== undefined) {
+            req.code = code;
+        }
+        if (message !== undefined) {
+            req.message = message;
+        }
+        await this.request(req);
+    }
     async nextEvent(timeoutMs = 1000) {
-        const json = await this.connection.nextEvent(timeoutMs);
-        return json == null ? null : JSON.parse(json);
+        const deadline = Date.now() + Math.max(0, timeoutMs);
+        while (true) {
+            const remaining = Math.max(0, deadline - Date.now());
+            const raw = await this.nextRawEvent(remaining);
+            if (raw === null) {
+                return null;
+            }
+            const name = raw.event;
+            if (typeof name !== 'string') {
+                throw new DictationError('invalid_response', "event missing string 'event' field");
+            }
+            if (!CONSUMER_EVENT_NAMES.has(name)) {
+                continue;
+            }
+            return raw;
+        }
     }
-    async *events() { while (!this.closed) {
-        const event = await this.nextEvent();
-        if (event) {
+    async *events() {
+        while (!this.closed) {
+            let event;
+            try {
+                event = await this.nextEvent(1000);
+            }
+            catch (err) {
+                if (this.closed && err instanceof DictationDisconnectedError) {
+                    return;
+                }
+                throw err;
+            }
+            if (event === null) {
+                continue;
+            }
             yield event;
-            if (event.kind === 'disconnected')
-                break;
-        }
-    } }
-    close() { this.closed = true; this.connection.close(); }
-}
-export class Client extends Connection {
-    static async connect(application, endpoint) {
-        const client = new Client(endpoint);
-        try {
-            await client.request({ op: 'register_client', application, processing: true });
-            return client;
-        }
-        catch (error) {
-            client.close();
-            throw error;
+            if (event.event === 'disconnected') {
+                return;
+            }
         }
     }
-    async activate() {
-        const reply = await this.request({ op: 'activate' });
-        if (reply.kind !== 'activated')
-            throw new Error('Invalid activation response');
-        return reply.activation;
-    }
-    async deactivate(activation) { await this.request({ op: 'deactivate', activation }); }
-    async respond(session, accept, audio = noAudio) { await this.request({ op: 'respond', session, accept, audio }); }
-    async acknowledge(session, applied, error = null) { await this.request({ op: 'acknowledge', session, applied, error }); }
-    async cancel(session) { await this.request({ op: 'cancel', session }); }
 }
+/** High-level DDP 0.1 Provider client (performs `hello` on `connect`). */
 export class Provider extends Connection {
-    static async connect(name, endpoint) {
-        const provider = new Provider(endpoint);
+    _protocolMinor = 0;
+    _features = [];
+    constructor(options) {
+        super('provider', options);
+    }
+    get protocolMinor() {
+        return this._protocolMinor;
+    }
+    get features() {
+        return this._features;
+    }
+    static async connect(name, options) {
+        const provider = new Provider(options);
         try {
-            await provider.request({ op: 'register_provider', name });
+            const req = {
+                op: 'hello',
+                major: PROTOCOL_MAJOR,
+                minor: PROTOCOL_MINOR,
+                name,
+            };
+            if (options?.features && options.features.length > 0) {
+                req.features = [...options.features];
+            }
+            const reply = await provider.request(req);
+            if (reply.major !== PROTOCOL_MAJOR) {
+                throw new DictationError('unsupported_version', `unsupported broker major version ${reply.major}`);
+            }
+            provider._protocolMinor = reply.minor;
+            provider._features = Object.freeze([...reply.features]);
             return provider;
         }
-        catch (error) {
+        catch (err) {
             provider.close();
-            throw error;
+            throw err;
         }
     }
-    async begin(audio = noAudio) {
-        const reply = await this.request({ op: 'begin', audio });
-        if (reply.kind !== 'started')
-            throw new Error('Invalid begin response');
+    hasFeature(feature) {
+        return this._features.includes(feature);
+    }
+    async begin() {
+        const reply = await this.request({ op: 'begin' });
         return reply.session;
     }
-    async audio(session, frame) { await this.request({ op: 'audio', session, frame }); }
-    async processing(session) { await this.request({ op: 'processing', session }); }
-    async complete(session, text, submit = false) { await this.request({ op: 'complete', session, transcript: { text, submit } }); }
-    async cancel(session) { await this.request({ op: 'cancel', session }); }
+    async startResult(session, accepted, message) {
+        const req = { op: 'start_result', session, accepted };
+        if (message !== undefined) {
+            req.message = message;
+        }
+        await this.request(req);
+    }
+    async visualization(session, frame) {
+        await this.request({ op: 'visualization', session, frame });
+    }
+    async liveTranscript(session, transcript) {
+        await this.request({ op: 'live_transcript', session, transcript });
+    }
+    async status(session, status) {
+        await this.request({ op: 'status', session, status });
+    }
+    async heartbeat(session) {
+        await this.request({ op: 'heartbeat', session });
+    }
+    async resolveEnd(session, requestId, accepted, code, message) {
+        const req = {
+            op: 'resolve_end',
+            session,
+            request_id: requestId,
+            accepted,
+        };
+        if (code !== undefined) {
+            req.code = code;
+        }
+        if (message !== undefined) {
+            req.message = message;
+        }
+        await this.request(req);
+    }
+    async complete(session, transcript) {
+        await this.request({ op: 'complete', session, transcript });
+    }
+    async cancel(session, code, message) {
+        const req = { op: 'cancel', session };
+        if (code !== undefined) {
+            req.code = code;
+        }
+        if (message !== undefined) {
+            req.message = message;
+        }
+        await this.request(req);
+    }
+    async nextEvent(timeoutMs = 1000) {
+        const deadline = Date.now() + Math.max(0, timeoutMs);
+        while (true) {
+            const remaining = Math.max(0, deadline - Date.now());
+            const raw = await this.nextRawEvent(remaining);
+            if (raw === null) {
+                return null;
+            }
+            const name = raw.event;
+            if (typeof name !== 'string') {
+                throw new DictationError('invalid_response', "event missing string 'event' field");
+            }
+            if (!PROVIDER_EVENT_NAMES.has(name)) {
+                continue;
+            }
+            return raw;
+        }
+    }
+    async *events() {
+        while (!this.closed) {
+            let event;
+            try {
+                event = await this.nextEvent(1000);
+            }
+            catch (err) {
+                if (this.closed && err instanceof DictationDisconnectedError) {
+                    return;
+                }
+                throw err;
+            }
+            if (event === null) {
+                continue;
+            }
+            yield event;
+            if (event.event === 'disconnected') {
+                return;
+            }
+        }
+    }
 }

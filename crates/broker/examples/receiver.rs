@@ -1,33 +1,33 @@
-//! Minimal receiving application. Replace the print with insertion into your captured target.
-use dictation_api::{Application, AudioFeatures, Client, Event};
+//! Minimal receiving Consumer application. Replace the print with insertion into your target.
+use dictation_api::{ApplicationInfo, CORE_FEATURES, Consumer, ConsumerEvent};
 use std::time::Duration;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let client = Client::connect(
-        Application {
-            id: "example.receiver".into(),
+    let features = CORE_FEATURES.iter().map(|s| (*s).to_string()).collect();
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.example.receiver".into(),
             name: "Example receiver".into(),
-            icon: None,
-            process_id: std::process::id(),
+            icon_png: None,
         },
+        features,
         None,
     )?;
-    let activation = client.activate()?;
     loop {
-        match client.next_event(Duration::from_secs(1))? {
-            Some(Event::Offer { session, .. }) => {
+        match consumer.next_event(Duration::from_secs(1))? {
+            Some(ConsumerEvent::Offer { session, .. }) => {
                 println!("capture original document and selection for {session}");
-                client.respond(&session, true, AudioFeatures::default())?;
+                consumer.accept(&session, None)?;
             }
-            Some(Event::Transcript {
+            Some(ConsumerEvent::Transcript {
                 session,
                 transcript,
             }) => {
                 println!("text={:?}, submit={}", transcript.text, transcript.submit);
-                client.acknowledge(&session, true, None)?;
-                client.deactivate(activation)?;
+                consumer.ack(&session, true, None)?;
                 break;
             }
-            Some(Event::Disconnected { .. }) => break,
+            Some(ConsumerEvent::Disconnected { .. }) => break,
             _ => {}
         }
     }

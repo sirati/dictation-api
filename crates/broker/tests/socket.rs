@@ -1,168 +1,346 @@
-use dictation_api::{Application, AudioFeatures, Client, Event, Provider};
+#![cfg(unix)]
+
+use dictation_api::{
+    ApplicationInfo, CORE_FEATURES, Consumer, ConsumerEvent, DictationContext, LiveTranscript,
+    Provider, ProviderEvent, ProviderStatus, SessionPhase, Transcript, VisualizationFrame,
+    load_endpoint,
+};
+use serde_json::{Value, json};
 use std::{
+    io::{BufRead, BufReader, Write},
+    os::unix::{fs::PermissionsExt, net::UnixStream},
+    path::{Path, PathBuf},
     process::{Child, Command},
     time::{Duration, Instant},
 };
-struct Broker(Child);
+
+struct Broker {
+    child: Child,
+    endpoint: PathBuf,
+    control: PathBuf,
+}
+
 impl Drop for Broker {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
-fn event_client(client: &Client) -> Event {
-    client
+
+fn spawn_broker(home: &Path, with_control: bool) -> Broker {
+    let control = home.join("control.sock");
+    let mut cmd = Command::new(
+        std::env::var_os("DICTATION_BROKER_EXE")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
+    );
+    cmd.arg("run")
+        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+        .env("DICTATION_API_NO_DBUS", "1")
+        .env("DICTATION_API_HOME", home);
+    if with_control {
+        cmd.env("DICTATION_BROKER_TEST_CONTROL_SOCK", &control);
+    }
+    let child = cmd.spawn().unwrap();
+    let endpoint = home.join("endpoint.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !endpoint.exists() || (with_control && !control.exists()) {
+        assert!(Instant::now() < deadline, "broker startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Broker {
+        child,
+        endpoint,
+        control,
+    }
+}
+
+fn control_call(sock: &Path, req: Value) -> Value {
+    let mut stream = UnixStream::connect(sock).unwrap();
+    writeln!(stream, "{req}").unwrap();
+    stream.flush().unwrap();
+    let mut line = String::new();
+    BufReader::new(stream).read_line(&mut line).unwrap();
+    let val: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(val["ok"], json!(true), "control request failed: {val}");
+    val
+}
+
+fn all_features() -> Vec<String> {
+    CORE_FEATURES.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn event_consumer(consumer: &Consumer) -> ConsumerEvent {
+    consumer
         .next_event(Duration::from_secs(3))
         .unwrap()
-        .expect("client event")
+        .expect("consumer event")
 }
-fn event_provider(provider: &Provider) -> Event {
+
+fn event_provider(provider: &Provider) -> ProviderEvent {
     provider
         .next_event(Duration::from_secs(3))
         .unwrap()
         .expect("provider event")
 }
+
 #[test]
-fn original_recipient_over_authenticated_socket() {
+fn full_session_and_permissions_over_unix_ipc() {
     let home = tempfile::tempdir().unwrap();
-    let _broker = Broker(
-        Command::new(
-            std::env::var_os("DICTATION_BROKER_EXE")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
-        )
-        .arg("run")
-        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
-        .env("DICTATION_API_NO_DBUS", "1")
-        .env("DICTATION_API_HOME", home.path())
-        .spawn()
-        .unwrap(),
+    let broker = spawn_broker(home.path(), true);
+
+    // RFC §3.1 & §3.2 permissions: dir 0700, endpoint.json 0600, sockets 0600.
+    assert_eq!(
+        std::fs::metadata(home.path()).unwrap().permissions().mode() & 0o777,
+        0o700
     );
-    let endpoint = home.path().join("endpoint.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !endpoint.exists() {
-        assert!(Instant::now() < deadline, "broker startup");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let application = |id: &str| Application {
-        id: id.into(),
-        name: format!("Application {id}"),
-        icon: Some("data:image/png;base64,aA==".into()),
-        process_id: std::process::id(),
-    };
-    let a = Client::connect(application("a"), Some(&endpoint)).unwrap();
-    let b = Client::connect(application("b"), Some(&endpoint)).unwrap();
-    let provider = Provider::connect("Speech engine", Some(&endpoint)).unwrap();
-    let stale = a.activate().unwrap();
-    b.activate().unwrap();
-    a.deactivate(stale).unwrap();
-    let session = provider
-        .begin(AudioFeatures {
-            level: true,
-            spectrum: true,
-        })
-        .unwrap();
-    assert!(matches!(event_client(&b),Event::Offer{session:s,..} if s==session));
-    assert!(a.next_event(Duration::from_millis(50)).unwrap().is_none());
-    a.activate().unwrap();
-    b.respond(
-        &session,
-        true,
-        AudioFeatures {
-            level: true,
-            spectrum: false,
+    assert_eq!(
+        std::fs::metadata(&broker.endpoint)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let ep = load_endpoint(Some(&broker.endpoint)).unwrap();
+    assert_eq!(ep.major, 0);
+    assert_eq!(ep.minor, 1);
+    let c_sock = ep.consumer.as_deref().unwrap();
+    let p_sock = ep.provider.as_deref().unwrap();
+    assert_ne!(c_sock, p_sock);
+    assert_eq!(
+        std::fs::metadata(c_sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        std::fs::metadata(p_sock).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.editor".into(),
+            name: "Test Editor".into(),
+            icon_png: None,
         },
+        all_features(),
+        Some(&broker.endpoint),
     )
     .unwrap();
-    assert!(
-        matches!(event_provider(&provider),Event::Ready{application:Some(app),audio,..} if app.id=="b" && app.icon.is_some() && audio.level && !audio.spectrum)
+    let provider = Provider::connect("Speech engine", all_features(), Some(&broker.endpoint)).unwrap();
+
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "editor" }),
     );
-    provider
-        .audio(
+
+    let session = provider.begin().unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer { session: s, .. } if s == session
+    ));
+
+    // Focus away after offer: target retention keeps offer valid.
+    control_call(&broker.control, json!({ "op": "clear_focus" }));
+
+    let snap = consumer
+        .accept(
             &session,
-            dictation_api::AudioFrame {
-                level: Some(0.4),
-                spectrum: None,
+            Some(DictationContext {
+                field_kind: Some("code".into()),
+                before_cursor: Some("fn main() ".into()),
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+    assert_eq!(snap.session, session);
+
+    assert!(matches!(
+        event_provider(&provider),
+        ProviderEvent::TargetUpdated {
+            session: s,
+            captured: true,
+            target: Some(app),
+            context: Some(ctx),
+            ..
+        } if s == session && app.id == "org.test.editor" && ctx.field_kind.as_deref() == Some("code")
+    ));
+
+    provider
+        .visualization(
+            &session,
+            VisualizationFrame {
+                level: 0.4,
+                bands: Some(vec![0.2, 0.4, 0.6]),
             },
         )
         .unwrap();
-    assert!(matches!(event_client(&b),Event::Audio{frame,..} if frame.level==Some(0.4)));
-    provider.processing(&session).unwrap();
-    assert!(matches!(event_client(&b),Event::Processing{session:s} if s==session));
-    provider.processing(&session).unwrap();
-    assert!(b.next_event(Duration::from_millis(50)).unwrap().is_none());
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Visualization { frame, .. } if (frame.level - 0.4).abs() < 1e-6
+    ));
+
     provider
-        .complete(&session, "captured selection", true)
+        .live_transcript(
+            &session,
+            LiveTranscript {
+                revision: 1,
+                stable: "captured ".into(),
+                tentative: "text".into(),
+            },
+        )
         .unwrap();
-    assert!(
-        matches!(event_client(&b),Event::Transcript{transcript,..} if transcript.text=="captured selection" && transcript.submit)
-    );
-    b.acknowledge(&session, true, None).unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::LiveTranscript { transcript, .. } if transcript.revision == 1
+    ));
+
+    provider
+        .status(
+            &session,
+            ProviderStatus {
+                phase: SessionPhase::Processing,
+                state: "ok".into(),
+                code: Some("transcribing".into()),
+                retry_after_ms: None,
+                message: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Status { status, .. }
+            if status.phase == SessionPhase::Processing && !status.stalled
+    ));
+
+    provider
+        .complete(
+            &session,
+            Transcript {
+                text: "captured selection".into(),
+                submit: true,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Transcript { transcript, .. }
+            if transcript.text == "captured selection" && transcript.submit
+    ));
+
+    consumer.ack(&session, true, None).unwrap();
     assert!(matches!(
         event_provider(&provider),
-        Event::Finished { applied: true, .. }
+        ProviderEvent::Finished { applied: true, .. }
     ));
 }
 
 #[test]
 fn offer_timeout_expires_without_polling() {
     let home = tempfile::tempdir().unwrap();
-    let _broker = Broker(
-        Command::new(
-            std::env::var_os("DICTATION_BROKER_EXE")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
-        )
-        .arg("run")
-        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
-        .env("DICTATION_API_NO_DBUS", "1")
-        .env("DICTATION_API_HOME", home.path())
-        .spawn()
-        .unwrap(),
-    );
-    let endpoint = home.path().join("endpoint.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !endpoint.exists() {
-        assert!(Instant::now() < deadline, "broker startup");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let client = Client::connect(
-        Application {
-            id: "timeout-client".into(),
-            name: "Timeout Client".into(),
-            icon: None,
-            process_id: std::process::id(),
+    let broker = spawn_broker(home.path(), true);
+
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.timeout".into(),
+            name: "Timeout Consumer".into(),
+            icon_png: None,
         },
-        Some(&endpoint),
+        Vec::new(),
+        Some(&broker.endpoint),
     )
     .unwrap();
-    let provider = Provider::connect("Speech engine", Some(&endpoint)).unwrap();
-    client.activate().unwrap();
+    let provider = Provider::connect("Speech engine", Vec::new(), Some(&broker.endpoint)).unwrap();
+
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "timeout" }),
+    );
     let started = Instant::now();
-    let session = provider.begin(AudioFeatures::default()).unwrap();
-    assert!(matches!(event_client(&client), Event::Offer { session: s, .. } if s == session));
-    let cancelled = client
+    let session = provider.begin().unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer { session: s, .. } if s == session
+    ));
+
+    let expired = consumer
         .next_event(Duration::from_secs(8))
         .unwrap()
-        .expect("offer timeout cancellation");
+        .expect("offer timeout ended event");
     let elapsed = started.elapsed();
-    assert!(
-        matches!(cancelled, Event::Cancelled { session: s, reason } if s == session && reason == "offer timed out")
-    );
-    let ready = provider
+    assert!(matches!(
+        expired,
+        ConsumerEvent::Ended { session: s, code, .. }
+            if s == session && code == "offer_expired"
+    ));
+
+    let updated = provider
         .next_event(Duration::from_secs(3))
         .unwrap()
-        .expect("provider fallback ready");
+        .expect("provider fallback target_updated");
     assert!(matches!(
-        ready,
-        Event::Ready {
+        updated,
+        ProviderEvent::TargetUpdated {
             session: s,
-            application: None,
-            ..
-        } if s == session
+            captured: false,
+            target: None,
+            context: None,
+            features,
+        } if s == session && features.is_empty()
     ));
     assert!(
         elapsed >= Duration::from_millis(4500) && elapsed <= Duration::from_secs(8),
         "unexpected offer timeout duration: {elapsed:?}"
     );
+}
+
+#[test]
+fn framing_protocol_error_and_graceful_shutdown() {
+    let home = tempfile::tempdir().unwrap();
+    let mut broker = spawn_broker(home.path(), true);
+    let ep = load_endpoint(Some(&broker.endpoint)).unwrap();
+
+    // 1. Raw CR framing violation closes connection with disconnected(protocol_error).
+    let mut raw = UnixStream::connect(ep.consumer.as_deref().unwrap()).unwrap();
+    raw.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    raw.write_all(b"{\"id\":1,\"op\":\"hello\"}\r\n").unwrap();
+    raw.flush().unwrap();
+    let mut line = String::new();
+    let mut br = BufReader::new(raw);
+    let n = br.read_line(&mut line).unwrap();
+    if n > 0 {
+        let val: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(val["event"], "disconnected");
+        assert_eq!(val["code"], "protocol_error");
+        line.clear();
+        assert_eq!(br.read_line(&mut line).unwrap(), 0, "expected EOF after disconnected");
+    }
+
+    // 2. Connected Consumer receives disconnected(broker_shutdown) on graceful_shutdown.
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.shutdown".into(),
+            name: "Shutdown Consumer".into(),
+            icon_png: None,
+        },
+        Vec::new(),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+
+    control_call(&broker.control, json!({ "op": "graceful_shutdown" }));
+
+    assert!(matches!(
+        consumer.next_event(Duration::from_secs(3)).unwrap(),
+        Some(ConsumerEvent::Disconnected { code, .. }) if code == "broker_shutdown"
+    ));
+    assert!(matches!(
+        consumer.next_event(Duration::from_secs(3)),
+        Err(dictation_api::Error::Disconnected)
+    ));
+
+    let status = broker.child.wait().unwrap();
+    assert!(status.success(), "expected clean broker exit, got {status}");
+    assert!(!broker.endpoint.exists(), "endpoint.json should be removed on shutdown");
 }
 
 #[cfg(target_os = "linux")]
@@ -186,25 +364,8 @@ fn total_context_switches(pid: u32) -> u64 {
 #[test]
 fn idle_broker_causes_zero_wakeups() {
     let home = tempfile::tempdir().unwrap();
-    let broker = Broker(
-        Command::new(
-            std::env::var_os("DICTATION_BROKER_EXE")
-                .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into()),
-        )
-        .arg("run")
-        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
-        .env("DICTATION_API_NO_DBUS", "1")
-        .env("DICTATION_API_HOME", home.path())
-        .spawn()
-        .unwrap(),
-    );
-    let endpoint = home.path().join("endpoint.json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while !endpoint.exists() {
-        assert!(Instant::now() < deadline, "broker startup");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let pid = broker.0.id();
+    let broker = spawn_broker(home.path(), true);
+    let pid = broker.child.id();
 
     std::thread::sleep(Duration::from_millis(250));
     let before = total_context_switches(pid);
@@ -212,17 +373,17 @@ fn idle_broker_causes_zero_wakeups() {
     let after = total_context_switches(pid);
     assert_eq!(after, before, "idle broker woke up without connected peers");
 
-    let client = Client::connect(
-        Application {
-            id: "idle-client".into(),
-            name: "Idle Client".into(),
-            icon: None,
-            process_id: std::process::id(),
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.idle".into(),
+            name: "Idle Consumer".into(),
+            icon_png: None,
         },
-        Some(&endpoint),
+        Vec::new(),
+        Some(&broker.endpoint),
     )
     .unwrap();
-    let provider = Provider::connect("Idle provider", Some(&endpoint)).unwrap();
+    let provider = Provider::connect("Idle provider", Vec::new(), Some(&broker.endpoint)).unwrap();
 
     std::thread::sleep(Duration::from_millis(250));
     let before = total_context_switches(pid);
@@ -233,19 +394,37 @@ fn idle_broker_causes_zero_wakeups() {
         "idle broker woke up with connected peers and no active session"
     );
 
-    client.activate().unwrap();
-    let session = provider.begin(AudioFeatures::default()).unwrap();
-    assert!(matches!(event_client(&client), Event::Offer { session: s, .. } if s == session));
-    client
-        .respond(&session, true, AudioFeatures::default())
-        .unwrap();
-    assert!(matches!(event_provider(&provider), Event::Ready { .. }));
-    provider.complete(&session, "done", false).unwrap();
-    assert!(matches!(event_client(&client), Event::Transcript { .. }));
-    client.acknowledge(&session, true, None).unwrap();
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "idle" }),
+    );
+    let session = provider.begin().unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer { session: s, .. } if s == session
+    ));
+    consumer.accept(&session, None).unwrap();
     assert!(matches!(
         event_provider(&provider),
-        Event::Finished { applied: true, .. }
+        ProviderEvent::TargetUpdated { captured: true, .. }
+    ));
+    provider
+        .complete(
+            &session,
+            Transcript {
+                text: "done".into(),
+                submit: false,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Transcript { .. }
+    ));
+    consumer.ack(&session, true, None).unwrap();
+    assert!(matches!(
+        event_provider(&provider),
+        ProviderEvent::Finished { applied: true, .. }
     ));
 
     std::thread::sleep(Duration::from_millis(250));

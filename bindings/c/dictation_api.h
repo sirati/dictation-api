@@ -9,80 +9,115 @@
 typedef struct DictationConnection DictationConnection;
 
 /**
- * Borrowed metadata, copied during client registration. Null icon means no icon.
+ * Borrowed Consumer metadata copied during `hello`. Null `icon_png` means no icon.
+ * OS process IDs must not be included (RFC §2.3, §3.1).
  */
 typedef struct DictationApplication {
   const char *id;
   const char *name;
-  const char *icon;
-  uint32_t process_id;
+  const char *icon_png;
 } DictationApplication;
 
 /**
- * Connect to the per-user broker. A null endpoint selects the default path.
- * On failure, writes an allocated message to error when error is non-null.
+ * Connect to the per-user broker using `endpoint.json`.
+ * `role` must be `"consumer"` or `"provider"`. A null `endpoint` selects the default path.
+ * On failure, writes an allocated message to `*error` when `error` is non-null.
+ *
  * # Safety
  * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
- * Connection pointers must come from this library and remain open until the call returns.
- * The optional error pointer must reference writable storage. Free returned strings with dictation_string_free.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
  */
-struct DictationConnection *dictation_connect(const char *endpoint,
-                                              char **error);
+struct DictationConnection *dictation_connect(const char *role, const char *endpoint, char **error);
 
 /**
- * Send a protocol Request encoded as JSON. The response or error is returned as JSON.
+ * Connect directly to a local Unix domain socket or Windows Named Pipe path.
+ * `role` must be `"consumer"` or `"provider"`.
+ *
+ * # Safety
+ * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
+ */
+struct DictationConnection *dictation_connect_path(const char *role,
+                                                   const char *socket_path,
+                                                   char **error);
+
+/**
+ * Connect to the Consumer endpoint and complete the DDP 0.1 `hello` handshake.
+ * `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
+ * A null `endpoint` selects the default discovery path.
+ *
+ * # Safety
+ * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
+ */
+struct DictationConnection *dictation_consumer_connect(const struct DictationApplication *application,
+                                                       const char *features_json,
+                                                       const char *endpoint,
+                                                       char **error);
+
+/**
+ * Connect to the Provider endpoint and complete the DDP 0.1 `hello` handshake.
+ * `features_json` may be null (defaults to `[]`) or a JSON array of feature strings.
+ * A null `endpoint` selects the default discovery path.
+ *
+ * # Safety
+ * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
+ */
+struct DictationConnection *dictation_provider_connect(const char *name,
+                                                       const char *features_json,
+                                                       const char *endpoint,
+                                                       char **error);
+
+/**
+ * Send a DDP 0.1 command payload encoded as a JSON object (with `"op"`, without `"id"`).
+ * On success, returns the `"ok"` JSON object string. On failure, returns null and writes
+ * a human-readable error (`"{code}: {message}"` for broker `ApiError`) to `*error`.
+ *
  * # Safety
  * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
  * Connection pointers must come from this library and remain open until the call returns.
- * The optional error pointer must reference writable storage. Free returned strings with dictation_string_free.
+ * The optional `error` pointer must reference writable storage. Free returned strings with
+ * `dictation_string_free`.
  */
 char *dictation_request(const struct DictationConnection *connection,
                         const char *json,
                         char **error);
 
 /**
- * Wait for an event. Null without an error means the wait timed out.
+ * Wait up to `timeout_ms` milliseconds for the next broker event encoded as JSON.
+ * Returns null with `*error == NULL` on timeout. On broker disconnect, writes
+ * `"disconnected"` to `*error` and returns null.
+ *
  * # Safety
- * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
- * Connection pointers must come from this library and remain open until the call returns.
- * The optional error pointer must reference writable storage. Free returned strings with dictation_string_free.
+ * Non-null pointers must be valid for this call. Connection pointers must come from this
+ * library and remain open until the call returns. The optional `error` pointer must
+ * reference writable storage. Free returned strings with `dictation_string_free`.
  */
 char *dictation_next_event(const struct DictationConnection *connection,
                            uint32_t timeout_ms,
                            char **error);
 
 /**
+ * Close and free a `DictationConnection`.
+ *
  * # Safety
- * The pointer must be null or an open connection returned by this library. Close each connection once; no call may use it concurrently with close.
+ * The pointer must be null or an open connection returned by this library. Close each
+ * connection once; no call may use it concurrently with close.
  */
 void dictation_close(struct DictationConnection *connection);
 
 /**
+ * Free a string returned by this library.
+ *
  * # Safety
- * The pointer must be null or an allocated string returned by this library. Free each string exactly once.
+ * The pointer must be null or an allocated string returned by this library. Free each
+ * string exactly once.
  */
 void dictation_string_free(char *value);
-
-/**
- * Connect as a receiving application. Metadata and endpoint strings are borrowed.
- * # Safety
- * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
- * Connection pointers must come from this library and remain open until the call returns.
- * The optional error pointer must reference writable storage. Free returned strings with dictation_string_free.
- */
-struct DictationConnection *dictation_client_connect(const struct DictationApplication *application,
-                                                     const char *endpoint,
-                                                     char **error);
-
-/**
- * Connect as a dictation provider. The name and endpoint strings are borrowed.
- * # Safety
- * Non-null pointers must be valid for this call. Strings must be NUL-terminated UTF-8.
- * Connection pointers must come from this library and remain open until the call returns.
- * The optional error pointer must reference writable storage. Free returned strings with dictation_string_free.
- */
-struct DictationConnection *dictation_provider_connect(const char *name,
-                                                       const char *endpoint,
-                                                       char **error);
 
 #endif  /* DICTATION_API_H */
