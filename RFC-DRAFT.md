@@ -7,7 +7,7 @@
 
 ## Abstract
 
-The Desktop Dictation Protocol connects speech dictation engines (Providers) and desktop applications (Consumers) through a per-user Broker over authenticated local IPC. It replaces synthetic global keystrokes and clipboard overwriting with explicit session routing, target retention across focus changes, overlapping background transcription, non-reconstructable display telemetry, revisable live partial transcripts, optional application context, operational status and stall reporting, provider-confirmed end-of-dictation intent, and focus-gated cross-application session transfer.
+The Desktop Dictation Protocol connects speech dictation engines and optional transcript post-processors (Providers) with desktop applications (Consumers) through a per-user Broker over authenticated local IPC. It replaces synthetic global keystrokes and clipboard overwriting with explicit session routing, target retention across focus changes, overlapping background transcription and post-processing, non-reconstructable display telemetry, revisable live partial transcripts, structured application context, operational status and stall reporting, provider-confirmed end-of-dictation intent, and focus-gated cross-application session transfer.
 
 Consumers and Providers speak separate protocols over separate local endpoints and meet at a narrow shared relay model. The Broker's sole responsibility in this specification is brokering dictation sessions between Providers and Consumers.
 
@@ -39,7 +39,7 @@ This protocol defines three roles:
 
 - **Broker:** A per-user intermediary that authenticates local peers, tracks desktop focus, arbitrates active capture, monitors Provider liveness, and relays session data.
 - **Consumer:** A desktop application (editor, terminal, chat client, or browser) that receives dictated text into a retained local target over the Consumer endpoint.
-- **Provider:** A speech recognition or dictation engine that captures speech and produces transcripts over the Provider endpoint.
+- **Provider:** A speech capture/recognition engine (`role: "capture"`, default) or an independent transcript post-processing engine (`role: "processor"`, such as a language cleanup or formatting model) connected over the Provider endpoint.
 
 ```text
 +------------------+                           +------------------+
@@ -67,7 +67,7 @@ The Broker may run as a standalone per-user daemon or be embedded inside a displ
 - How the Broker observes desktop focus and groups OS processes into Application Instances.
 - How the OS or compositor grants microphone access or global hotkeys to a Provider.
 - How the desktop environment renders system-level dictation indicators.
-- Which operations (`start`, `begin`, `query_active`, `claim`) local policy permits per peer, how the Broker selects among multiple Providers, and local caps on concurrent sessions.
+- Which operations (`start`, `begin`, `query_active`, `claim`) local policy permits per peer, how the Broker selects capture Providers and chains zero or more post-processing Providers, and local caps on concurrent sessions.
 
 A stricter Broker (such as a compositor) enforces policy through standard wire mechanisms: rejecting disallowed operations with `not_authorized`, declining optional features such as `"context"` during `hello`, omitting optional `target` metadata from Provider events, or directly replying `{ "accepted": false, "code": "policy" }` to Consumer `end`.
 
@@ -216,7 +216,7 @@ Every frame uses one of four mutually exclusive flat shapes:
 
 The Broker initiates inbound command processing on a connection in FIFO order. Because `start` and `end` wait asynchronously for the Provider, replies on a connection MAY complete out of order if the peer pipelines commands; peers correlate replies by `id`. Outbound events remain FIFO relative to Broker state transitions, and the response to any state-mutating request MUST be enqueued before events caused by that request on the same connection.
 
-The Broker MUST bound per-connection outbound queues. An undelivered `visualization`, `live_transcript`, or `context` event MAY be replaced by a newer update for the same session. When `target_updated` is enqueued on `claim`, the Broker MUST drop any undelivered `context` event for that session from the prior owner. Control and lifecycle events MUST NEVER be dropped; if a peer fails to drain its queue, the Broker closes the connection (optionally sending `disconnected(code: "slow_consumer")` first). On any deliberate close after writing a final frame, the Broker SHOULD flush and half-close the write side before closing the descriptor completely.
+The Broker MUST bound per-connection outbound queues. An undelivered `visualization`, `live_transcript`, `live_transcript_edit`, or `context` event MAY be replaced by a newer update for the same session. When `target_updated` is enqueued on `claim`, the Broker MUST drop any undelivered `context` or `live_transcript_edit` event for that session from the prior owner. Control and lifecycle events MUST NEVER be dropped; if a peer fails to drain its queue, the Broker closes the connection (optionally sending `disconnected(code: "slow_consumer")` first). On any deliberate close after writing a final frame, the Broker SHOULD flush and half-close the write side before closing the descriptor completely.
 
 ---
 
@@ -235,7 +235,7 @@ Before applying the 0.1 schema to an initial `hello`, the Broker MUST inspect `h
 Within `major == 0`, all implementations MUST follow four rules:
 
 1. **Ignore unknown object properties:** Decoders MUST ignore unrecognized properties on every JSON object. Optional properties added in `0.x` MUST have deterministic defaults when omitted.
-2. **Open enumerations:** `StatusState`, `SessionStatus.code`, `DictationContext.field_kind`, `EndReply.code`, `EndedEvent.code`, `DisconnectedEvent.code`, and `ApiError.code` are open `OpenCode` strings. Decoders MUST NOT reject unknown values: treat unknown `DictationContext.field_kind` as generic plain text, unknown `EndReply.code` as rejection, unknown `StatusState` or `SessionStatus.code` generically while preserving `phase` and `stalled`, unknown `EndedEvent.code` as session termination (discarding previews), and unknown `ApiError.code` as command failure without disconnecting.
+2. **Open enumerations:** `StatusState`, `SessionStatus.code`, `DictationContext.field_kind`, `DictationContext.language`, `ContextItem.kind`, `EndReply.code`, `EndedEvent.code`, `DisconnectedEvent.code`, and `ApiError.code` are open `OpenCode` strings. Decoders MUST NOT reject unknown values: treat unknown `DictationContext.field_kind` as generic plain text, ignore unknown `DictationContext.language`, treat unknown `ContextItem.kind` as generic reference text (`"reference"`), treat unknown `EndReply.code` as rejection, treat unknown `StatusState` or `SessionStatus.code` generically while preserving `phase` and `stalled`, treat unknown `EndedEvent.code` as session termination (discarding previews), and treat unknown `ApiError.code` as command failure without disconnecting.
 3. **Unknown operations:** After `hello`, an unrecognized `op` MUST fail with `ApiError(code: "unsupported_operation")` while leaving the connection open.
 4. **Capability-gated events:** The Broker MUST NOT emit events gated by unnegotiated features or extensions; as defense in depth, peers SHOULD ignore unrecognized `event` names.
 
@@ -246,16 +246,17 @@ All optional behavior is negotiated once during `hello` via `features` (`Feature
 - **Core optional features (`OpenCode`):**
   - `"visualization"`: Display-only animation telemetry (`VisualizationFrame`).
   - `"live_transcript"`: Revisable partial transcripts (`LiveTranscript`).
+  - `"live_transcript_edit"`: Consumer-to-Provider live edits of an active partial transcript (`LiveTranscriptEdit`); requires `"live_transcript"` (Brokers MUST NOT negotiate `"live_transcript_edit"` unless `"live_transcript"` is also negotiated on that connection).
   - `"end_intent"`: Provider-confirmed non-optimistic Consumer `end`.
   - `"context"`: Consumer-supplied input and view context (`DictationContext`).
 - **Versioned extensions (`ExtensionId`):** Reverse-DNS identifiers `<reverse-dns>.<name>@<major>` (for example, `org.example.word_timestamps@1`). Breaking changes increment `@<major>`.
 
 Standard Version 0.1 operations (`start`, `begin`, `query_active`, `claim`, `target_updated`) are governed by Broker policy (`not_authorized` when restricted), not `features`.
 
-During `hello`, each peer advertises supported `features` and the Broker replies with the subset it implements and permits (`consumer_features` or `provider_features`). Brokers MUST NOT advertise extensions they do not implement. For any session:
+During `hello`, each peer advertises supported `features` and the Broker replies with the subset it implements and permits (`consumer_features` or `provider_features`). Brokers MUST NOT advertise extensions they do not implement, MUST NOT grant `"live_transcript_edit"` without `"live_transcript"`, and MUST NOT grant capture-only features (`"visualization"`, `"end_intent"`) to a `"processor"` Provider. For any session:
 
-- When `captured == true`, active session features are `provider_features ∩ consumer_features`.
-- When `captured == false`, Provider session events (`start_session`, `target_updated`) carry `features: []`. (Each Consumer `offer` carries `provider_features ∩ consumer_features` for that offered connection.)
+- When `captured == true`, active capture-stage features are `capture_provider_features ∩ consumer_features`, and active processor-stage features on `process_session` (or `target_updated` sent to a processor) are `processor_features ∩ consumer_features ∩ { "live_transcript", "live_transcript_edit", "context" }` (plus any Broker-implemented extensions valid in `Processing`).
+- When `captured == false`, Provider session events (`start_session`, `target_updated`, `process_session`) carry `features: []`. (Each Consumer `offer` carries `capture_provider_features ∩ consumer_features` for that offered connection.)
 
 Extensions define collision-resistant property names (prefixed with their namespace or `ExtensionId`), new `op` values, or new `event` values, and MUST NOT be used unless negotiated. Extensions MUST NOT add fields to `query_active`, its reply, `active_cleared`, or `disconnected`.
 
@@ -272,13 +273,18 @@ For each non-terminal session, the Broker maintains:
 | Variable | Type | Meaning |
 |---|---|---|
 | `id` | `SessionId` | Unique identifier assigned at creation |
-| `provider` | Provider connection | Speech engine owning capture and transcription |
+| `capture_provider` | Capture Provider connection | Speech engine owning capture, initial recognition, and final `finished` outcome |
+| `active_stage` | Provider connection | Provider currently active on the session (`capture_provider` during `Starting`/`Capturing`/initial `Processing`, or the active `"processor"` Provider during post-processing) |
+| `remaining_processors` | List of Processor connections | Ordered remaining `"processor"` stages selected by Broker policy after capture `complete` |
+| `stage_transcript` | `Transcript \| null` | Last completed stage's `Transcript` (fallback input while a `"processor"` stage runs) |
 | `phase` | `Starting \| Capturing \| Processing \| Delivering` | Current lifecycle phase |
 | `target` | Consumer connection or `null` | Owning Consumer (`captured = (target != null)`) |
 | `pending_offers` | Set of Consumer connections | Unanswered connections for initial `offer` |
-| `pending_transcript` | `Transcript \| null` | Final transcript buffered if `complete` arrives during `pending_offers` |
+| `pending_transcript` | `Transcript \| null` | Final transcript buffered if delivery begins during `pending_offers` |
 | `status` | `SessionStatus` | Current operational status (initialized on entering `Capturing` to `{ phase: "capturing", state: "ok", stalled: false }`) |
-| `latest_transcript` | `LiveTranscript \| null` | Most recent valid live preview (for `accept` and `claim` snapshots) |
+| `latest_transcript` | `LiveTranscript \| null` | Most recent valid live preview (for `accept` and `claim` snapshots; tracks `last_revision`) |
+| `latest_live_edit` | `LiveTranscriptEdit \| null` | Most recent valid Consumer live transcript edit (stored whenever `consumer_features` includes `"live_transcript_edit"`, cleared on `claim`; tracks monotonic `last_edit_revision`) |
+| `latest_context` | `DictationContext \| null` | Most recent valid Consumer-supplied context snapshot (stored whenever `consumer_features` includes `"context"`, so downstream `"processor"` stages receive it even if `capture_provider` did not negotiate `"context"`) |
 | `pending_end` | `{ consumer_cmd_id, request_id, deadline } \| null` | Unresolved Consumer `end` command, if any |
 | `last_request_id` | Integer (`0..=2^53-1`) | Highest `request_id` issued for `end_requested` (initially `0`) |
 
@@ -307,7 +313,9 @@ For each non-terminal session, the Broker maintains:
                           +-------------+
                           | Processing  |<-- live_transcript, status,
                           +------+------+    context, heartbeat
-                                 | complete (also valid from Capturing;
+                                 |           (optional 0..N processor
+                                 |            stages via process_session)
+                                 | final complete (also valid from Capturing;
                                  | buffers if pending_offers non-empty;
                                  | uncaptured & no offers -> Terminated)
                                  v
@@ -319,8 +327,9 @@ For each non-terminal session, the Broker maintains:
                            [ Terminated ]
 
   cancel (in Capturing/Processing), peer disconnects (table below),
-  or PROVIDER_TIMEOUT (30 s without Provider activity in Capturing or
-  Processing) terminate a session directly.
+  or PROVIDER_TIMEOUT (30 s without active-stage Provider activity in
+  Capturing or Processing) terminate a session directly (a processor
+  stage timeout or disconnect falls back to stage_transcript; Section 7.5).
 
               Figure 2: Session Lifecycle State Machine
 ```
@@ -329,12 +338,13 @@ Once captured (`target != null`), a session NEVER reverts to uncaptured (`target
 
 #### Peer disconnect matrix (applied per affected session)
 
-| Phase | Owning Consumer Disconnects | Provider Disconnects |
-|---|---|---|
-| `Starting` | Abort session; emit `ended(consumer_disconnected)` to Provider | Abort session; reply `provider_unavailable` to pending `start` |
-| `Capturing` / `Processing` (captured) | Abort session (fail-closed); emit `ended(consumer_disconnected)` to Provider | Abort session; reply `invalid_state` to any pending `end`; emit `ended(provider_disconnected)` to Consumer |
-| `Capturing` / `Processing` (uncaptured) | Remove from `pending_offers`; if last pending offer, emit `target_updated(captured: false, features: [])` | Abort session; emit `ended(provider_disconnected)` to remaining `pending_offers` |
-| `Delivering` | If `target`: terminate and emit `finished(applied: false)` to Provider. If in `pending_offers`: remove; if last offer, terminate and emit `finished(applied: false)` | Keep session in `Delivering` until offer/delivery resolves (Broker already holds final transcript) |
+| Phase | Owning Consumer Disconnects | Capture Provider Disconnects | Active Processor Disconnects |
+|---|---|---|---|
+| `Starting` | Abort session; emit `ended(consumer_disconnected)` to Capture Provider | Abort session; reply `provider_unavailable` to pending `start` | *(not applicable)* |
+| `Capturing` / `Processing` (captured, capture stage) | Abort session (fail-closed); emit `ended(consumer_disconnected)` to Capture Provider | Abort session; reply `invalid_state` to any pending `end`; emit `ended(provider_disconnected)` to Consumer | *(not applicable)* |
+| `Processing` (post-processing stage) | Abort session (fail-closed); emit `ended(consumer_disconnected)` to Active Processor and Capture Provider | If `target != null` or `pending_offers` non-empty, keep session running so post-processing delivers to Consumer; if uncaptured with no offers, abort and emit `ended(provider_disconnected)` to Active Processor | Fall back to `stage_transcript` and advance to the next processor or `Delivering`/uncaptured `finished` |
+| `Capturing` / `Processing` (uncaptured, capture stage) | Remove from `pending_offers`; if last pending offer, emit `target_updated(captured: false, features: [])` | Abort session; emit `ended(provider_disconnected)` to remaining `pending_offers` | *(not applicable)* |
+| `Delivering` | If `target`: terminate and emit `finished(applied: false)` to Capture Provider. If in `pending_offers`: remove; if last offer, terminate and emit `finished(applied: false)` | Keep session in `Delivering` until offer/delivery resolves (Broker already holds final transcript) | *(not applicable)* |
 
 ### 5.3. Core protocol flows
 
@@ -401,22 +411,35 @@ Providers SHOULD send frames at 15 to 30 Hz. The Broker rejects out-of-range val
 { "level": 0.42, "bands": [0.18, 0.35, 0.54, 0.41, 0.22, 0.10] }
 ```
 
-#### 5.4.2. Live partial transcripts (`LiveTranscript`)
+#### 5.4.2. Live partial transcripts (`LiveTranscript`) and live edits (`LiveTranscriptEdit`)
 
 Non-authoritative full-snapshot preview updates during `Capturing` and `Processing`:
 
 - **`revision`** (`PositiveSafeInt`, REQUIRED): Strictly increasing per session starting at `1` (`revision <= last_revision` fails with `invalid_argument`).
 - **`stable`** (`String`, REQUIRED): Higher-confidence prefix for display styling (may be `""`).
 - **`tentative`** (`String`, REQUIRED): Lower-confidence trailing hypothesis for display styling (may be `""`).
+- **`acked_edit_revision`** (`NonNegativeSafeInt|null`, OPTIONAL): Highest Consumer `edit_revision` already incorporated into this preview (`0` or omitted when none). If non-null and greater than the session's `last_edit_revision`, fails with `invalid_argument`.
 
 Each `LiveTranscript` completely replaces the session's previous preview (`stable + tentative`, with no implicit whitespace added). A higher `revision` MAY rewrite, shorten, or clear **any** text sent in earlier revisions, including text previously sent in `stable` (for example, after punctuation, capitalization, homophone correction, or second-pass rescoring). `stable` and `tentative` are visual-confidence styling hints only (for example, normal contrast versus muted text); neither is append-only or immutable. Consumers MUST keep the entire live preview provisional and replaceable until final `transcript` arrives. Sending empty strings for both fields with a higher `revision` clears the preview; `ended` discards it without committing.
+
+When `"live_transcript_edit"` is negotiated, a Consumer MAY allow the user to edit the active live preview inline during `Capturing` or `Processing` and send full-snapshot `LiveTranscriptEdit` updates (`live_transcript_edit` command):
+
+- **`edit_revision`** (`PositiveSafeInt`, REQUIRED): Strictly increasing per session (`edit_revision <= last_edit_revision` fails with `invalid_argument`).
+- **`base_revision`** (`NonNegativeSafeInt`, REQUIRED): The Provider `LiveTranscript.revision` on which the user's edit is based (`0` if before any `LiveTranscript`; `base_revision > last_revision` fails with `invalid_argument`).
+- **`text`** (`String`, REQUIRED): Full current user-edited text of the active live transcript span (bounded by `MAX_FRAME_BYTES`; `""` if cleared).
+
+Sending full snapshots avoids cross-language UTF-8/UTF-16 range mismatches and makes rapid keystrokes safely coalescable in the Broker. Providers compare `text` against their own `base_revision` snapshot both to preserve user corrections (setting `acked_edit_revision` on subsequent `LiveTranscript` and final `Transcript` payloads) and as misunderstanding feedback (for example, learning a proper noun or identifier mid-utterance). If a Consumer has sent `local_edit_revision` and receives a `LiveTranscript` or final `Transcript` whose `acked_edit_revision` is absent or less than `local_edit_revision`, the Consumer knows its newer edit raced in flight and SHOULD reconcile locally rather than blindly clobbering the user's typing. If `"live_transcript_edit"` is not active for a session, a Consumer either keeps the live preview read-only or merges local edits strictly client-side.
 
 ```json
 { "revision": 4, "stable": "We should ship the draft ", "tentative": "tonight" }
 ```
 
 ```json
-{ "revision": 5, "stable": "We should ship the RFC-Draft tonight.", "tentative": "" }
+{ "edit_revision": 1, "base_revision": 4, "text": "We should ship the RFC-Draft tonight" }
+```
+
+```json
+{ "revision": 5, "stable": "We should ship the RFC-Draft tonight.", "tentative": "", "acked_edit_revision": 1 }
 ```
 
 #### 5.4.3. Operational status and per-session keep-alive watchdog
@@ -458,6 +481,7 @@ When a valid Provider command arrives for a session whose `stalled` is `true`, t
 
 - **`text`** (`String`, REQUIRED): Final authoritative recognized text, bounded by `MAX_FRAME_BYTES`.
 - **`submit`** (`Boolean`, OPTIONAL, default `false`): Advisory signal that the user spoke a submit command (such as "press enter") and the Consumer should submit the target input after inserting `text`.
+- **`acked_edit_revision`** (`NonNegativeSafeInt|null`, OPTIONAL): Highest Consumer `LiveTranscriptEdit.edit_revision` incorporated into this final transcript (`0` or omitted when none; `> last_edit_revision` fails with `invalid_argument`).
 
 Empty `text` (`""`) is valid only when `submit` is `true` (a spoken submit command with no preceding words); the Broker MUST reject `text: ""` with `submit` absent or `false` using `invalid_argument`. If capture finishes with zero recognized speech and no submit command, the Provider MUST call `cancel(code: "no_speech")`.
 
@@ -465,40 +489,69 @@ Empty `text` (`""`) is valid only when `submit` is `true` (a spoken submit comma
 { "text": "Ship the draft.", "submit": true }
 ```
 
-#### 5.4.5. Application context (`DictationContext`)
+#### 5.4.5. Structured application context (`DictationContext`)
 
-When `"context"` is negotiated, a Consumer MAY supply a snapshot describing where the user is and what is already in or around the target text box (on `start`, `accept`, `claim`, or mid-session via `context`). Text excerpt fields use `ContextText`: a UTF-8 string of at most `MAX_CONTEXT_TEXT_BYTES` (`4096` octets) with no ASCII control characters except HT (`%x09`), LF (`%x0A`), and CR (`%x0D`). All properties are OPTIONAL:
+When `"context"` is negotiated, a Consumer MAY supply a structured snapshot describing the active text box, current task/document metadata, and typed reference context (on `start`, `accept`, `claim`, or mid-session via `context`). Application identity ("what application is the user in?") is supplied separately by the Broker via `target` (`ApplicationInfo`) on `start_session`, `target_updated`, and `process_session` rather than duplicated inside `DictationContext`.
 
-- **`field_kind`** (`OpenCode|null`): Input surface category. Standard values: `"plain_text"`, `"chat"`, `"email"`, `"code"`, `"terminal"`, `"search"`, `"prompt"`.
-- **`location`** (`NonEmptyIdentifier|null`): Short human-readable label for the active view, document, thread, or channel (`1..=256` octets, no control characters).
-- **`before_cursor`** (`ContextText|null`): Plain text immediately preceding the cursor or selection (trailing suffix closest to cursor if truncated).
-- **`selected`** (`ContextText|null`): Currently selected plain text in the target input.
-- **`after_cursor`** (`ContextText|null`): Plain text immediately following the cursor or selection (leading prefix closest to cursor if truncated).
-- **`surrounding`** (`ContextText|null`): Plain-text reference context outside the target text box (for example, recent messages in a chat or assistant thread, or visible lines near the input).
-- **`vocabulary`** (`NonEmptyIdentifier[]|null`, `<= 128` unique items): Context-specific terms, identifiers, or proper nouns to bias recognition and spelling.
+Text excerpt fields use `ContextText`: a UTF-8 string of at most `MAX_CONTEXT_TEXT_BYTES` (`4096` octets) with no ASCII control characters except HT (`%x09`), LF (`%x0A`), and CR (`%x0D`). Across one `DictationContext`, the combined UTF-8 octet length of `summary`, `before_cursor`, `selected`, `after_cursor`, and every `items[].text` MUST NOT exceed `MAX_CONTEXT_TOTAL_BYTES` (`65536` octets). All properties of `DictationContext` are OPTIONAL:
+
+- **`field_kind`** (`OpenCode|null`): Input surface category. Standard values: `"plain_text"`, `"chat"`, `"email"`, `"code"`, `"terminal"`, `"search"`, `"prompt"`, `"comment"`.
+- **`language`** (`OpenCode|null`): Primary programming or natural language of the active input (for example, `"rust"`, `"typescript"`, `"markdown"`, `"en"`).
+- **`location`** (`NonEmptyIdentifier|null`): Short human-readable label for the active view, file, thread, or channel (`1..=256` octets, no control characters).
+- **`title`** (`NonEmptyIdentifier|null`): Current title of the document, thread, issue, email, or task the user is working on (`1..=256` octets, no control characters).
+- **`summary`** (`ContextText|null`): Short human-readable summary of the current task, document, or conversation.
+- **`before_cursor`** (`ContextText|null`): Plain text in the active input immediately preceding the cursor or selection (trailing suffix closest to cursor if truncated).
+- **`selected`** (`ContextText|null`): Currently selected plain text in the active input.
+- **`after_cursor`** (`ContextText|null`): Plain text in the active input immediately following the cursor or selection (leading prefix closest to cursor if truncated).
+- **`items`** (`ContextItem[]|null`, `<= MAX_CONTEXT_ITEMS` (`32`) entries): Ordered list of typed context entries outside the active input text box. Each `ContextItem` is an object with:
+  - **`kind`** (`OpenCode`, REQUIRED): Semantic category of the excerpt. Standard values:
+    - `"surrounding_before"`: Lines or document text immediately preceding the active input/cursor region (for example, the N lines of code above the cursor in an editor).
+    - `"surrounding_after"`: Lines or document text immediately following the active input/cursor region (for example, the N lines of code below the cursor in an editor).
+    - `"conversation_turn"`: One recent turn or message in an agentic coding, chat, or email transcript (ordered oldest to newest; `role` carries the speaker such as `"user"` or `"assistant"`).
+    - `"quoted_excerpt"`: A specific passage the user has quoted, cited, or selected from another message or document and is directly commenting on or replying to.
+    - `"reference"`: Any other relevant reference text (such as a diff hunk, error output, or note).
+  - **`role`** (`NonEmptyIdentifier|null`, OPTIONAL): Speaker or source role (for example, `"user"`, `"assistant"`, `"system"`, or a participant name).
+  - **`label`** (`NonEmptyIdentifier|null`, OPTIONAL): Short human-readable description of the entry (for example, `"Lines 110-140"` or `"Quoted passage being commented on"`).
+  - **`language`** (`OpenCode|null`, OPTIONAL): Language hint for this entry when distinct from the active input (for example, `"rust"` or `"diff"`).
+  - **`text`** (`ContextText`, REQUIRED): Plain-text content of the entry.
+- **`vocabulary`** (`NonEmptyIdentifier[]|null`, `<= 128` unique items): Context-specific terms, symbols, identifiers, or proper nouns to bias recognition and spelling.
 
 For `ContextText` fields, `""` explicitly indicates empty text (such as cursor at the start of an input or no selection), whereas `null` or omission means not supplied. Every `DictationContext` atomically replaces the session's previous context; `null` clears it. Upon receiving `target_updated`, a Provider MUST discard any context from the prior Consumer and replace it with `target_updated.context` (or none if omitted or `null`).
 
-Consumers MUST NOT include passwords, masked secret values, or non-consented private/incognito text, and SHOULD NOT place absolute filesystem paths or credentialed URLs in `location`. Both Broker and Provider MUST treat every field of `DictationContext` as untrusted plain text and MUST NOT perform filesystem reads, network lookups, or markup execution from it.
+Consumers MUST NOT include passwords, masked secret values, or non-consented private/incognito text, and SHOULD NOT place absolute filesystem paths or credentialed URLs in `location`, `title`, or `label`. Both Broker and Provider MUST treat every field of `DictationContext` as untrusted plain text and MUST NOT perform filesystem reads, network lookups, or markup execution from it.
 
 ```json
 {
-  "field_kind": "prompt",
+  "field_kind": "comment",
   "location": "Thread: dictation",
-  "before_cursor": "Please update the RFC-Draft to ",
+  "title": "DDP 0.1 Protocol Revision",
+  "summary": "Adding typed context entries and post-processor chaining.",
+  "before_cursor": "Please clarify that ",
   "selected": "",
   "after_cursor": "",
-  "surrounding": "Assistant: Validated the draft and schemas.",
+  "items": [
+    {
+      "kind": "conversation_turn",
+      "role": "assistant",
+      "text": "The Broker enforces at most one capturing session at a time."
+    },
+    {
+      "kind": "quoted_excerpt",
+      "role": "assistant",
+      "label": "Quoted passage being commented on",
+      "text": "at most one capturing session at a time"
+    }
+  ],
   "vocabulary": ["RFC-Draft", "LiveTranscript", "DictationContext"]
 }
 ```
 
 #### 5.4.6. Feature-filtered relay
 
-Optional streams are checked against the sender's negotiated `hello` features and forwarded only when present in the active session intersection (`provider_features ∩ consumer_features`):
+Optional streams are checked against the sender's negotiated `hello` features and forwarded only when permitted for the active peer:
 
-- **Provider to Consumer (`visualization`, `live_transcript`):** Accepted in any valid session phase whenever permitted by `provider_features`; valid `live_transcript` commands always update `latest_transcript`, and events are forwarded only when `target != null` and the feature is also in `consumer_features`.
-- **Consumer to Provider (`context`):** Non-null `context` on `start`, `accept`, or `claim`, and any `context` command, require `"context"` in `consumer_features` (`unsupported_feature` otherwise); validated against `DictationContext` bounds and forwarded to the Provider only when `"context"` is also in `provider_features`.
+- **Provider to Consumer (`visualization`, `live_transcript`):** Accepted in any valid session phase whenever permitted by the active stage's `provider_features`; valid `live_transcript` commands always update `latest_transcript` (and `last_revision`), and events are forwarded only when `target != null` and the feature is also in `consumer_features`.
+- **Consumer to Provider (`context`, `live_transcript_edit`):** Non-null `context` on `start`, `accept`, or `claim`, and any `context` command, require `"context"` in `consumer_features` (`unsupported_feature` otherwise); `live_transcript_edit` requires `"live_transcript_edit"` in `consumer_features` (`unsupported_feature` otherwise). The Broker validates and stores `latest_context` and `latest_live_edit` on the session (even if the capture Provider did not negotiate the feature), forwards live commands to `active_stage` whenever that feature is in `active_stage`'s `provider_features`, and includes them on `process_session` for downstream `"processor"` stages that negotiated them.
 
 ---
 
@@ -573,11 +626,12 @@ Parameterless event `{ "event": "active_cleared" }` emitted once if a session pr
 
 Moves the external capturing session into this Consumer upon explicit user action (either after `query_active` returned `true`, or after `start` returned `other_dictation_active`). Before sending `claim`, the Consumer MUST capture its local insertion target.
 
-Request: `{ "op": "claim", "context"?: DictationContext|null }`. Before inspecting session state or spending the failed-`claim` probe budget, the Broker checks policy (`not_authorized`), OS focus (`not_focused`), and non-null `context` feature and bounds (`unsupported_feature` / `invalid_argument`; structural validation MAY run first after `hello`), then checks the unused failed-`claim` probe (`claim_unavailable`). If no external capturing session exists, the Broker marks the failed-`claim` probe spent and rejects with `claim_unavailable`. Otherwise it atomically rejects any `pending_end` on the prior owner with `ApiError(invalid_state)`, drops any undelivered `context` event for the session from the prior owner, sets `target = caller`, and emits `ended(code: "transferred")` to the prior owner without identifying the caller. It then emits `target_updated(captured: true)` to the Provider (including caller's `context` only when non-null and `"context"` is active, or omitting/`null` so the Provider clears prior context) and replies `SessionSnapshot`.
+Request: `{ "op": "claim", "context"?: DictationContext|null }`. Before inspecting session state or spending the failed-`claim` probe budget, the Broker checks policy (`not_authorized`), OS focus (`not_focused`), and non-null `context` feature and bounds (`unsupported_feature` / `invalid_argument`; structural validation MAY run first after `hello`), then checks the unused failed-`claim` probe (`claim_unavailable`). If no external capturing session exists, the Broker marks the failed-`claim` probe spent and rejects with `claim_unavailable`. Otherwise it atomically rejects any `pending_end` on the prior owner with `ApiError(invalid_state)`, drops any undelivered `context` or `live_transcript_edit` event for the session from the prior owner, clears `latest_live_edit` (preserving monotonic `last_edit_revision`), sets `target = caller`, and emits `ended(code: "transferred")` to the prior owner without identifying the caller. It then emits `target_updated(captured: true)` to the Provider (including caller's `context` only when non-null and `"context"` is active, or omitting/`null` so the Provider clears prior context) and replies `SessionSnapshot`.
 
-### 6.4. Session control (`context`, `end`, `ack`, `cancel`) and `SessionSnapshot`
+### 6.4. Session control (`context`, `live_transcript_edit`, `end`, `ack`, `cancel`) and `SessionSnapshot`
 
-- **`context { session, context }`:** Replaces (`DictationContext`) or clears (`null`) Consumer context for an owned session in `Capturing` or `Processing` (for example, after an intra-app view change or cursor edit). Requires `"context"` in `consumer_features` (`unsupported_feature`) and valid `Capturing`/`Processing` phase (`invalid_state`). Replies `{}` (`EmptyOk`) and emits `context` to the Provider only when `"context"` is in `provider_features` (Section 5.4.6). Does not reset Provider liveness timers. Consumers SHOULD debounce rapid edits and send updates only on meaningful target or view changes; Brokers MAY rate-limit updates with `limit_exceeded`.
+- **`context { session, context }`:** Replaces (`DictationContext`) or clears (`null`) Consumer context for an owned session in `Capturing` or `Processing` (for example, after an intra-app view change or cursor edit). Requires `"context"` in `consumer_features` (`unsupported_feature`) and valid `Capturing`/`Processing` phase (`invalid_state`). Replies `{}` (`EmptyOk`) and emits `context` to `active_stage` only when `"context"` is in `active_stage`'s `provider_features` (Section 5.4.6). Does not reset Provider liveness timers. Consumers SHOULD debounce rapid edits and send updates only on meaningful target or view changes; Brokers MAY rate-limit updates with `limit_exceeded`.
+- **`live_transcript_edit { session, edit }`:** Sends a user-edited snapshot (`LiveTranscriptEdit`) of the active live transcript span for an owned session in `Capturing` or `Processing` (`invalid_state` in `Starting`/`Delivering`). Requires `"live_transcript_edit"` in `consumer_features` (`unsupported_feature`), `edit.edit_revision > last_edit_revision`, and `edit.base_revision <= last_revision` (`invalid_argument`). Replies `{}` (`EmptyOk`), stores `latest_live_edit` and `last_edit_revision`, and emits `live_transcript_edit` to `active_stage` when `"live_transcript_edit"` is in `active_stage`'s `provider_features`. Does not reset Provider liveness timers. Late edits during `Processing` are best-effort; if `complete` races an edit, `Transcript.acked_edit_revision` lets the Consumer detect and reconcile the unacknowledged edit. Consumers SHOULD debounce keystrokes; Brokers MAY coalesce or rate-limit updates (`limit_exceeded`).
 - **`end { session }`:** Non-optimistic user intent to stop capturing and transcribe (unlike `cancel`, which discards audio). Requires `"end_intent"` in active session features (`unsupported_feature`), `phase == Capturing`, and `pending_end == null` (`invalid_state`; permitted while `stalled == true`). The Broker increments `last_request_id`, sends `end_requested(session, request_id)` to the Provider, arms `END_INTENT_TIMEOUT` (`5 s`), and holds the reply until resolution:
   - Provider `resolve_end(accepted: true)` or Provider `status(phase: "processing")` / `complete`: transitions `phase` and `status.phase` to `"processing"` and replies `{ "accepted": true }`. On `resolve_end(accepted: true)`, a separate `status` event is emitted only if `stalled` also cleared from `true` to `false` (enqueued before `{ "accepted": true }` per Section 5.4.3). On `status(phase: "processing")` or `complete`, `{ "accepted": true }` is enqueued before the forwarded `status` or `transcript` event.
   - Provider `resolve_end(accepted: false, code?, message?)` or local compositor policy rejection: stays in `Capturing` and replies `{ "accepted": false, "code"?: ..., "message"?: ... }` (standard codes `"user_continuing"`, `"busy"`, `"policy"`).
@@ -597,7 +651,7 @@ Request: `{ "op": "claim", "context"?: DictationContext|null }`. Before inspecti
 
 #### `SessionSnapshot` (returned by `start`, `accept`, and `claim`)
 
-Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` (`FeatureList`, equal to `provider_features ∩ consumer_features`), `status` (`SessionStatus`, with `phase: "processing"` if `complete` already buffered during `pending_offers`), and optional `latest_transcript` (`LiveTranscript|null`, included only when `"live_transcript"` is active).
+Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` (`FeatureList`, equal to `capture_provider_features ∩ consumer_features`), `status` (`SessionStatus`, with `phase: "processing"` if `complete` already buffered during `pending_offers`), optional `latest_transcript` (`LiveTranscript|null`, included only when `"live_transcript"` is active), and optional `last_edit_revision` (`NonNegativeSafeInt`, included when `> 0` or `"live_transcript_edit"` is in `consumer_features` so a claiming Consumer begins `edit_revision` strictly above `last_edit_revision`).
 
 ```json
 {
@@ -629,36 +683,38 @@ Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` 
 
 ## 7. Provider protocol
 
-Providers connect to the Provider endpoint and conform to [`schema/ddp-provider.schema.json`](./schema/ddp-provider.schema.json). Session-scoped commands fail with `unknown_session` if `session` does not exist or belongs to another Provider.
+Providers connect to the Provider endpoint and conform to [`schema/ddp-provider.schema.json`](./schema/ddp-provider.schema.json). A Provider declares its `role` during `hello`: `"capture"` (default; captures audio and produces initial speech transcripts) or `"processor"` (post-processes completed transcripts in `Processing`, such as language-model cleanup or formatting). Session-scoped commands fail with `unknown_session` if `session` does not exist or is not assigned to the caller, and fail with `invalid_state` if the caller is not the session's `active_stage` (for example, a capture Provider after handing off to a processor, or a processor calling capture-only commands).
 
 ### 7.1. Handshake (`hello`)
 
 First command on every Provider connection (Section 4.1).
 
-- **Request:** `hello { major: 0, minor: UInt32, name: NonEmptyIdentifier, features?: FeatureList }` (`features` defaults to `[]` when omitted; `null` fails with `invalid_argument`).
-- **Reply (`HelloReply`):** `{ major: 0, minor: effective_minor, features: provider_features }`
+- **Request:** `hello { major: 0, minor: UInt32, name: NonEmptyIdentifier, role?: "capture" | "processor", features?: FeatureList }` (`role` defaults to `"capture"` when omitted; `null` or any other value fails with `invalid_argument`; `features` defaults to `[]` when omitted; `null` fails with `invalid_argument`).
+- **Reply (`HelloReply`):** `{ major: 0, minor: effective_minor, features: provider_features }` (for `role: "processor"`, capture-only features `"visualization"` and `"end_intent"` are excluded from `provider_features`).
 
 ```json
-{ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "features": ["visualization", "live_transcript", "end_intent", "context"] }
+{ "id": 1, "op": "hello", "major": 0, "minor": 1, "name": "Local ASR", "role": "capture", "features": ["visualization", "live_transcript", "end_intent", "context"] }
 ```
 
 ### 7.2. Session initiation (`begin`, `start_session`, `start_result`)
 
+Capture-only (`role: "capture"`). Calling `begin` from a `"processor"` connection fails with `invalid_state`.
+
 #### `begin`
 
-Initiates a capturing session from a Provider trigger. Request: `{ "op": "begin" }`. Fails with `not_authorized` if disallowed by Broker policy, `limit_exceeded` if concurrent-session limits are reached, `invalid_state` if this Provider already owns a session in `Starting`/`Capturing`, or `other_dictation_active` if another Provider owns one. Earlier `Processing`/`Delivering` sessions do NOT block `begin`.
+Initiates a capturing session from a Capture Provider trigger. Request: `{ "op": "begin" }`. Fails with `not_authorized` if disallowed by Broker policy, `limit_exceeded` if concurrent-session limits are reached, `invalid_state` if this Provider is a `"processor"` or already owns a session in `Starting`/`Capturing`, or `other_dictation_active` if another Provider owns one. Earlier `Processing`/`Delivering` sessions do NOT block `begin`.
 
 On success, creates the session in `Capturing`, replies `{ "session": SessionId }`, and either issues `offer` to the focused Consumer Application Instance or immediately emits `target_updated(captured: false, features: [])`.
 
 #### `start_session` and `start_result`
 
-When a Consumer calls `start`, or an external Broker trigger initiates dictation, the Broker emits `start_session { session, captured, target?, context?, features }` (`target` and `context` omitted or `null` and `features: []` when `captured: false`; `target` omitted under privacy policy; `context` included only when supplied and `"context"` is active).
+When a Consumer calls `start`, or an external Broker trigger initiates dictation, the Broker selects a `"capture"` Provider and emits `start_session { session, captured, target?, context?, features }` (`target` and `context` omitted or `null` and `features: []` when `captured: false`; `target` omitted under privacy policy; `context` included only when supplied and `"context"` is active).
 
-The Provider MUST answer within `START_TIMEOUT` (`5 s`) via `start_result { session, accepted, message? }` (`message` ignored when `accepted: true`), replying `{}`. Fails with `invalid_state` outside `Starting`. On a Broker-triggered session (`captured: false`), `start_result(accepted: true)` enters `Capturing` and issues `offer` or `target_updated(captured: false, features: [])` identically to `begin`.
+The Capture Provider MUST answer within `START_TIMEOUT` (`5 s`) via `start_result { session, accepted, message? }` (`message` ignored when `accepted: true`), replying `{}`. Fails with `invalid_state` outside `Starting`. On a Broker-triggered session (`captured: false`), `start_result(accepted: true)` enters `Capturing` and issues `offer` or `target_updated(captured: false, features: [])` identically to `begin`.
 
 ### 7.3. Target updates (`target_updated`)
 
-Emitted as `target_updated { session, captured, target?, context?, features }` when initial `offer` resolution completes or when a focused Consumer claims the session (`target` and `context` MUST be omitted or `null` and `features` MUST be `[]` when `captured: false`). Receiving `target_updated` implicitly supersedes any earlier unanswered `end_requested` and replaces any prior `DictationContext` (clearing it when `context` is absent or `null`).
+Emitted as `target_updated { session, captured, target?, context?, features }` when initial `offer` resolution completes or when a focused Consumer claims the session (`target` and `context` MUST be omitted or `null` and `features` MUST be `[]` when `captured: false`). If a `"processor"` stage is already active on the session when an initial offer resolves, the Broker emits `target_updated` to both the Capture Provider and the active Processor (with each stage's permitted `features`). Receiving `target_updated` implicitly supersedes any earlier unanswered `end_requested` and replaces any prior `DictationContext` (clearing it when `context` is absent or `null`).
 
 ```json
 {
@@ -673,18 +729,48 @@ Emitted as `target_updated { session, captured, target?, context?, features }` w
 
 ### 7.4. Streaming, liveness, end resolution, completion, and cancellation
 
-Every command below replies `{}` (`EmptyOk`) and resets that session's `STALL_TIMEOUT` and `PROVIDER_TIMEOUT` timers (Section 5.4.3):
+Every command below replies `{}` (`EmptyOk`) and resets that session's `STALL_TIMEOUT` and `PROVIDER_TIMEOUT` timers (Section 5.4.3). Capture-only commands (`visualization`, `resolve_end`) fail with `invalid_state` on `"processor"` connections; processing commands (`live_transcript`, `status`, `heartbeat`, `complete`, `cancel`) require the caller to be the session's `active_stage` (else `invalid_state`):
 
-- **`visualization { session, frame }`:** Valid in `Capturing` only; requires `"visualization"` in `provider_features` (`unsupported_feature`).
-- **`live_transcript { session, transcript }`:** Valid in `Capturing` or `Processing`; requires `"live_transcript"` in `provider_features` (`unsupported_feature`).
-- **`status { session, status }`:** Valid in `Capturing` or `Processing`. Atomically replaces the session's `ProviderStatus`. Moving `phase` to `"processing"` auto-accepts any `pending_end`.
-- **`heartbeat { session }`:** Per-session keep-alive, valid in `Capturing` or `Processing` (`invalid_state` in `Starting`/`Delivering`). Resets that session's `STALL_TIMEOUT` and `PROVIDER_TIMEOUT` without modifying session status, keeping the session alive indefinitely; emits no Consumer event unless clearing `stalled: true`.
-- **`resolve_end { session, request_id, accepted, code?, message? }`:** Answers `end_requested` within `END_INTENT_TIMEOUT` (`5 s`). Fails with `invalid_state` in `Starting`. Otherwise, if `request_id > last_request_id`, fails with `invalid_argument`. If `request_id` matches `pending_end`, resolves Consumer `end` (Section 6.4; `accepted: true` transitions to `Processing` and ignores `code`/`message`). For stale `request_id <= last_request_id` (after timeout or transfer): `accepted: true` while still in `Capturing` MUST fail with `invalid_state` so the Provider never silently stops its microphone while the Broker stays in `Capturing`; `accepted: false`, or any stale `resolve_end` in `Processing`/`Delivering`, succeeds as a no-op `{}`.
-- **`complete { session, transcript }`:** Valid in `Capturing` or `Processing` (auto-accepts any `pending_end`).
-  - If `target != null`: moves to `Delivering`, emits `transcript` to Consumer, and arms `DELIVERY_TIMEOUT` (`10 s`). Upon `ack`, Consumer disconnect, or timeout (sending `ended(code: "timeout")` to Consumer), terminates the session and emits `finished` (`applied: false` on disconnect/timeout).
-  - If `target == null` and `pending_offers` is non-empty: moves to `Delivering`, sets `status.phase = "processing"`, and buffers `transcript` until `accept` or offer expiry (Section 6.2).
-  - If `target == null` and `pending_offers` is empty: terminates immediately and emits `finished(applied: false)`. (For uncaptured sessions, Providers MAY instead terminate with `cancel` once capture ends to avoid transmitting private text through the Broker.)
-- **`cancel { session, code?, message? }`:** Valid in `Capturing` or `Processing` (`invalid_state` in `Starting`/`Delivering`). Default `code` is `"user_cancelled"`. Terminates the session (failing any `pending_end` with `invalid_state`) and emits `ended` to `target` or remaining `pending_offers`.
+- **`visualization { session, frame }`:** Valid for the Capture Provider in `Capturing` only; requires `"visualization"` in `provider_features` (`unsupported_feature`).
+- **`live_transcript { session, transcript }`:** Valid for `active_stage` in `Capturing` or `Processing`; requires `"live_transcript"` in `active_stage`'s `provider_features` (`unsupported_feature`). Revision MUST remain strictly greater than `last_revision` across both capture and post-processing stages.
+- **`status { session, status }`:** Valid for `active_stage` in `Capturing` or `Processing`. Atomically replaces the session's `ProviderStatus`. Moving `phase` to `"processing"` auto-accepts any `pending_end`.
+- **`heartbeat { session }`:** Per-session keep-alive, valid for `active_stage` in `Capturing` or `Processing` (`invalid_state` in `Starting`/`Delivering`). Resets that session's `STALL_TIMEOUT` and `PROVIDER_TIMEOUT` without modifying session status, keeping the session alive indefinitely; emits no Consumer event unless clearing `stalled: true`.
+- **`resolve_end { session, request_id, accepted, code?, message? }`:** Capture-only; answers `end_requested` within `END_INTENT_TIMEOUT` (`5 s`). Fails with `invalid_state` in `Starting` or on `"processor"` connections. Otherwise, if `request_id > last_request_id`, fails with `invalid_argument`. If `request_id` matches `pending_end`, resolves Consumer `end` (Section 6.4; `accepted: true` transitions to `Processing` and ignores `code`/`message`). For stale `request_id <= last_request_id` (after timeout or transfer): `accepted: true` while still in `Capturing` MUST fail with `invalid_state` so the Provider never silently stops its microphone while the Broker stays in `Capturing`; `accepted: false`, or any stale `resolve_end` in `Processing`/`Delivering`, succeeds as a no-op `{}`.
+- **`complete { session, transcript, post_process? }`:** Valid for `active_stage` in `Capturing` or `Processing` (auto-accepts any `pending_end`). Optional `post_process` (`Boolean`, default `true`) is honored on the Capture Provider's `complete` and ignored on `"processor"` stages: when `post_process` is `false` (for example, a cloud capture engine that already ran language-model cleanup) or `transcript.text == ""` (a pure submit command), the Broker skips `"processor"` stages unless local policy overrides.
+  - **Dispatching to a `"processor"` stage:** If the Broker selects one or more `"processor"` Providers for this session (or more stages remain in `remaining_processors`), the session stays in (or enters) `Processing`, stores `stage_transcript = transcript`, advances `active_stage` to the next `"processor"`, updates `status` to `{ phase: "processing", state: "ok", stalled: false, code: "formatting" }` (emitting `status` to `target` if captured), resets `STALL_TIMEOUT`/`PROVIDER_TIMEOUT`, and emits `process_session` (Section 7.5) to that `"processor"`.
+  - **Final stage completion (no more processors):**
+    - If `target != null`: moves to `Delivering`, emits `transcript` to Consumer, and arms `DELIVERY_TIMEOUT` (`10 s`). Upon `ack`, Consumer disconnect, or timeout (sending `ended(code: "timeout")` to Consumer), terminates the session and emits `finished` (`applied: false` on disconnect/timeout) to `capture_provider`.
+    - If `target == null` and `pending_offers` is non-empty: moves to `Delivering`, sets `status.phase = "processing"`, and buffers `transcript` until `accept` or offer expiry (Section 6.2).
+    - If `target == null` and `pending_offers` is empty: terminates immediately and emits `finished(applied: false)` to `capture_provider`, including `"transcript": transcript` if at least one `"processor"` stage ran so `capture_provider` can insert the refined text into the non-DDP surface. (When no post-processing is needed for uncaptured sessions, Capture Providers MAY instead terminate with `cancel` once capture ends to avoid transmitting private text through the Broker.)
+- **`cancel { session, code?, message? }`:** Valid for `active_stage` in `Capturing` or `Processing` (`invalid_state` in `Starting`/`Delivering`). Default `code` is `"user_cancelled"`.
+  - On the capture stage, terminates the session (failing any `pending_end` with `invalid_state`) and emits `ended` to `target` or remaining `pending_offers`.
+  - On a `"processor"` stage: if `code` is `"user_cancelled"` or `"no_speech"`, terminates the session and emits `ended` to `target` (or `pending_offers`) and to `capture_provider`; for any other failure `code` (such as `"error"`), falls back gracefully to `stage_transcript` and advances to the next processor or final delivery (Section 7.5).
+
+### 7.5. Separate post-processing stages (`process_session`)
+
+To support decoupled speech recognition (ASR) and language post-processing (LLM cleanup, punctuation, code/identifier formatting, voice commands) across independent processes, the Broker chains zero or more `role: "processor"` Providers after a Capture Provider calls `complete`.
+
+When dispatching a stage to a `"processor"`, the Broker emits:
+
+```json
+{
+  "event": "process_session",
+  "session": "s-42",
+  "transcript": { "text": "um ship the rfc draft tonight", "submit": false },
+  "last_revision": 3,
+  "captured": true,
+  "target": { "id": "org.example.editor", "name": "Example Editor" },
+  "context": { "field_kind": "prompt", "title": "DDP 0.1" },
+  "latest_edit": { "edit_revision": 1, "base_revision": 3, "text": "ship the RFC-Draft tonight" },
+  "features": ["live_transcript", "live_transcript_edit", "context"]
+}
+```
+
+- `last_revision` (`0..=2^53-1`, REQUIRED) gives the highest `LiveTranscript.revision` already emitted for the session (`0` if none), so a streaming `"processor"` begins at `last_revision + 1`.
+- `latest_edit` (`LiveTranscriptEdit|null`, OPTIONAL) carries the Consumer's most recent live transcript edit when `captured == true` and `"live_transcript_edit"` is in the processor's active `features` (omitted or `null` otherwise).
+- `target`, `context`, and `features` follow `TargetBinding` and Broker privacy policy (Section 4.3, Section 5.4.6).
+- While active, the `"processor"` uses `status`, `heartbeat`, `live_transcript`, `complete`, and `cancel` under the same per-session `STALL_TIMEOUT` (`1 s`) and `PROVIDER_TIMEOUT` (`30 s`) watchdog. Once its `complete` replies `{}`, the `"processor"` is finished with that session (it does not receive `finished`).
+- **Fail-safe fallback:** If an active `"processor"` disconnects, expires `PROVIDER_TIMEOUT`, or calls `cancel` with a code other than `"user_cancelled"` or `"no_speech"`, the Broker preserves the user's dictation by falling back to `stage_transcript` (emitted by the previous stage) and advancing to the next `"processor"` or final delivery, emitting `ended(code: "timeout")` to the timed-out `"processor"` if still connected.
 
 ```json
 { "id": 5, "op": "status", "session": "s-42", "status": { "phase": "processing", "state": "ok", "code": "uploading" } }
@@ -694,17 +780,19 @@ Every command below replies `{}` (`EmptyOk`) and resets that session's `STALL_TI
 { "id": 6, "op": "heartbeat", "session": "s-42" }
 ```
 
-### 7.5. Provider events reference
+### 7.6. Provider events reference
 
-| `event` | Properties | Meaning |
-|---|---|---|
-| `start_session` | `session`, `captured`, `target?`, `context?`, `features` | Broker instruction to start capture; answer with `start_result` (Section 7.2) |
-| `target_updated` | `session`, `captured`, `target?`, `context?`, `features` | Offer resolved or session claimed by another Consumer (Section 7.3) |
-| `context` | `session`, `context` (`DictationContext\|null`) | Replaces or clears Consumer-supplied context mid-session (Section 5.4.5) |
-| `end_requested` | `session`, `request_id` | Consumer requested end of capture; answer with `resolve_end` (Section 7.4) |
-| `finished` | `session`, `applied`, `message?` | Final delivery outcome after `ack`, disconnect, timeout, or uncaptured completion (Section 7.4) |
-| `ended` | `session`, `code`, `message?` | Terminal abortion, disconnect, or timeout (Section 8.2) |
-| `disconnected` | `code`, `message?` | Broker closing connection (Section 8.2) |
+| `event` | Role | Properties | Meaning |
+|---|---|---|---|
+| `start_session` | `capture` | `session`, `captured`, `target?`, `context?`, `features` | Broker instruction to start capture; answer with `start_result` (Section 7.2) |
+| `process_session` | `processor` | `session`, `transcript`, `last_revision`, `captured`, `target?`, `context?`, `latest_edit?`, `features` | Broker dispatch of completed transcript for post-processing (Section 7.5) |
+| `target_updated` | both | `session`, `captured`, `target?`, `context?`, `features` | Offer resolved or session claimed by another Consumer (Section 7.3) |
+| `context` | both | `session`, `context` (`DictationContext\|null`) | Replaces or clears Consumer-supplied context mid-session (Section 5.4.5) |
+| `live_transcript_edit` | both | `session`, `edit` (`LiveTranscriptEdit`) | User edited the active live transcript span mid-session (Section 5.4.2) |
+| `end_requested` | `capture` | `session`, `request_id` | Consumer requested end of capture; answer with `resolve_end` (Section 7.4) |
+| `finished` | `capture` | `session`, `applied`, `transcript?`, `message?` | Final delivery outcome after `ack`, disconnect, timeout, or uncaptured completion (includes `transcript` on uncaptured post-processed completion; Section 7.4) |
+| `ended` | both | `session`, `code`, `message?` | Terminal abortion, disconnect, or timeout (Section 8.2) |
+| `disconnected` | both | `code`, `message?` | Broker closing connection (Section 8.2) |
 
 ---
 
@@ -753,7 +841,7 @@ Unexpected transport EOF without a preceding `disconnected` event indicates an a
 
 ### 8.3. Normative bounds and protocol timeouts
 
-Implementations MUST enforce these eight bounds (identifier and diagnostic string octet limits are defined in Section 2.3 and companion schemas):
+Implementations MUST enforce these ten bounds (identifier and diagnostic string octet limits are defined in Section 2.3 and companion schemas):
 
 | Bound | Limit | Timeout | Duration |
 |---|---|---|---|
@@ -764,7 +852,9 @@ Implementations MUST enforce these eight bounds (identifier and diagnostic strin
 | `MAX_VISUALIZATION_BANDS` | `16` bands (`1..=16`) | `PROVIDER_TIMEOUT` | `30 s` |
 | `MAX_VISUALIZATION_HZ` | `30` Hz outbound per session | `DELIVERY_TIMEOUT` | `10 s` |
 | `MAX_CONTEXT_TEXT_BYTES` | `4096` UTF-8 octets per context text field | `END_INTENT_TIMEOUT` | `5 s` |
-| `MAX_CONTEXT_VOCABULARY` | `128` unique entries per `DictationContext` | `FOCUS_QUERY_WINDOW` | `2 s` |
+| `MAX_CONTEXT_ITEMS` | `32` `ContextItem` entries per `DictationContext` | `FOCUS_QUERY_WINDOW` | `2 s` |
+| `MAX_CONTEXT_TOTAL_BYTES` | `65536` UTF-8 octets combined context text | | |
+| `MAX_CONTEXT_VOCABULARY` | `128` unique entries per `DictationContext` | | |
 
 A Broker SHOULD permit at least `8` concurrent non-terminal sessions so overlapping `Processing`/`Delivering` sessions work reliably. Brokers MUST NOT enforce an arbitrary wall-clock maximum session lifetime; each `Capturing` or `Processing` session stays open indefinitely as long as the Provider sends valid commands or `heartbeat { session }` for it within `PROVIDER_TIMEOUT`.
 

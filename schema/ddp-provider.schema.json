@@ -45,6 +45,10 @@
         }
       ]
     },
+    "ProviderRole": {
+      "description": "Provider pipeline role declared on hello. Defaults to capture when omitted.",
+      "enum": ["capture", "processor"]
+    },
     "ProviderRequest": {
       "oneOf": [
         {
@@ -56,6 +60,7 @@
             "major": { "const": 0 },
             "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
             "name": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+            "role": { "$ref": "#/$defs/ProviderRole" },
             "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
           }
         },
@@ -132,12 +137,13 @@
         },
         {
           "type": "object",
-          "description": "Deliver the final authoritative transcript.",
+          "description": "Deliver a stage's completed transcript (moving to post-processing or final delivery).",
           "required": ["op", "session", "transcript"],
           "properties": {
             "op": { "const": "complete" },
             "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
-            "transcript": { "$ref": "ddp-common.schema.json#/$defs/Transcript" }
+            "transcript": { "$ref": "ddp-common.schema.json#/$defs/Transcript" },
+            "post_process": { "type": "boolean" }
           }
         },
         {
@@ -207,10 +213,38 @@
     "ProviderEvent": {
       "oneOf": [
         {
-          "description": "Broker instruction to start capturing a session. Provider MUST answer with start_result.",
+          "description": "Broker instruction to start capturing a session. Capture Provider MUST answer with start_result.",
           "allOf": [
             { "$ref": "#/$defs/TargetBinding" },
             { "required": ["event"], "properties": { "event": { "const": "start_session" } } }
+          ]
+        },
+        {
+          "description": "Broker dispatch of a completed transcript to a post-processing Provider (role: processor).",
+          "allOf": [
+            { "$ref": "#/$defs/TargetBinding" },
+            {
+              "required": ["event", "transcript", "last_revision"],
+              "properties": {
+                "event": { "const": "process_session" },
+                "transcript": { "$ref": "ddp-common.schema.json#/$defs/Transcript" },
+                "last_revision": { "$ref": "ddp-common.schema.json#/$defs/NonNegativeSafeInt" },
+                "latest_edit": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/LiveTranscriptEdit" }, { "type": "null" }] }
+              }
+            },
+            {
+              "if": {
+                "not": {
+                  "required": ["features"],
+                  "properties": { "features": { "contains": { "const": "live_transcript_edit" } } }
+                }
+              },
+              "then": {
+                "properties": {
+                  "latest_edit": { "type": "null" }
+                }
+              }
+            }
           ]
         },
         {
@@ -232,6 +266,16 @@
         },
         {
           "type": "object",
+          "description": "Forwards a Consumer's user-edited live transcript snapshot for a captured session.",
+          "required": ["event", "session", "edit"],
+          "properties": {
+            "event": { "const": "live_transcript_edit" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "edit": { "$ref": "ddp-common.schema.json#/$defs/LiveTranscriptEdit" }
+          }
+        },
+        {
+          "type": "object",
           "description": "Requests that the Provider stop capturing and begin transcribing.",
           "required": ["event", "session", "request_id"],
           "properties": {
@@ -242,12 +286,13 @@
         },
         {
           "type": "object",
-          "description": "Final delivery outcome after Consumer ack, Consumer disconnect during delivering, delivery timeout, or uncaptured completion.",
+          "description": "Final delivery outcome after Consumer ack, Consumer disconnect during delivering, delivery timeout, or uncaptured completion. Includes transcript on uncaptured post-processed completion.",
           "required": ["event", "session", "applied"],
           "properties": {
             "event": { "const": "finished" },
             "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
             "applied": { "type": "boolean" },
+            "transcript": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/Transcript" }, { "type": "null" }] },
             "message": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DiagnosticMessage" }, { "type": "null" }] }
           }
         },

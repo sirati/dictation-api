@@ -14,6 +14,11 @@
       "minimum": 1,
       "maximum": 9007199254740991
     },
+    "NonNegativeSafeInt": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
     "NonEmptyIdentifier": {
       "type": "string",
       "minLength": 1,
@@ -44,7 +49,7 @@
       "pattern": "^[A-Za-z][A-Za-z0-9_-]*(\\.[A-Za-z][A-Za-z0-9_-]*)+@[1-9][0-9]{0,8}$"
     },
     "FeatureId": {
-      "description": "Core optional feature (visualization, live_transcript, end_intent, context) or versioned reverse-DNS extension (<reverse-dns>.<name>@<major>).",
+      "description": "Core optional feature (visualization, live_transcript, live_transcript_edit, end_intent, context) or versioned reverse-DNS extension (<reverse-dns>.<name>@<major>).",
       "oneOf": [
         { "$ref": "#/$defs/OpenCode" },
         { "$ref": "#/$defs/ExtensionId" }
@@ -140,7 +145,18 @@
       "properties": {
         "revision": { "$ref": "#/$defs/PositiveSafeInt" },
         "stable": { "type": "string" },
-        "tentative": { "type": "string" }
+        "tentative": { "type": "string" },
+        "acked_edit_revision": { "oneOf": [{ "$ref": "#/$defs/NonNegativeSafeInt" }, { "type": "null" }] }
+      }
+    },
+    "LiveTranscriptEdit": {
+      "type": "object",
+      "description": "Consumer-supplied full-snapshot user edit of the active live transcript span, bounded by MAX_FRAME_BYTES.",
+      "required": ["edit_revision", "base_revision", "text"],
+      "properties": {
+        "edit_revision": { "$ref": "#/$defs/PositiveSafeInt" },
+        "base_revision": { "$ref": "#/$defs/NonNegativeSafeInt" },
+        "text": { "type": "string" }
       }
     },
     "ContextText": {
@@ -149,19 +165,43 @@
       "maxLength": 4096,
       "pattern": "^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]*$"
     },
+    "ContextItem": {
+      "type": "object",
+      "description": "One typed context entry supplied by a Consumer. kind is an open enumeration (standard values: surrounding_before, surrounding_after, conversation_turn, quoted_excerpt, reference); receivers MUST treat unknown kinds as generic reference text.",
+      "required": ["kind", "text"],
+      "properties": {
+        "kind": { "$ref": "#/$defs/OpenCode" },
+        "role": { "oneOf": [{ "$ref": "#/$defs/NonEmptyIdentifier" }, { "type": "null" }] },
+        "label": { "oneOf": [{ "$ref": "#/$defs/NonEmptyIdentifier" }, { "type": "null" }] },
+        "language": { "oneOf": [{ "$ref": "#/$defs/OpenCode" }, { "type": "null" }] },
+        "text": { "$ref": "#/$defs/ContextText" }
+      }
+    },
     "DictationContext": {
       "type": "object",
-      "description": "Optional Consumer-supplied context snapshot describing the active input target and surrounding view. All fields are optional and MUST be treated as untrusted plain text (no filesystem or network dereferencing).",
+      "description": "Optional Consumer-supplied context snapshot describing the active input target, current document/task metadata, and typed reference entries (surrounding code, conversation turns, quoted excerpts, and other text). Application identity is supplied separately via ApplicationInfo in target. All fields are optional and MUST be treated as untrusted plain text. Combined UTF-8 length of summary, before_cursor, selected, after_cursor, and all items[].text MUST NOT exceed MAX_CONTEXT_TOTAL_BYTES (65536 octets).",
       "properties": {
         "field_kind": {
-          "description": "Open enumeration. Standard values: plain_text, chat, email, code, terminal, search, prompt.",
+          "description": "Open enumeration. Standard values: plain_text, chat, email, code, terminal, search, prompt, comment.",
           "oneOf": [{ "$ref": "#/$defs/OpenCode" }, { "type": "null" }]
         },
+        "language": { "oneOf": [{ "$ref": "#/$defs/OpenCode" }, { "type": "null" }] },
         "location": { "oneOf": [{ "$ref": "#/$defs/NonEmptyIdentifier" }, { "type": "null" }] },
+        "title": { "oneOf": [{ "$ref": "#/$defs/NonEmptyIdentifier" }, { "type": "null" }] },
+        "summary": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
         "before_cursor": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
         "selected": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
         "after_cursor": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
-        "surrounding": { "oneOf": [{ "$ref": "#/$defs/ContextText" }, { "type": "null" }] },
+        "items": {
+          "oneOf": [
+            {
+              "type": "array",
+              "items": { "$ref": "#/$defs/ContextItem" },
+              "maxItems": 32
+            },
+            { "type": "null" }
+          ]
+        },
         "vocabulary": {
           "oneOf": [
             {
@@ -218,7 +258,8 @@
       "required": ["text"],
       "properties": {
         "text": { "type": "string" },
-        "submit": { "type": "boolean" }
+        "submit": { "type": "boolean" },
+        "acked_edit_revision": { "oneOf": [{ "$ref": "#/$defs/NonNegativeSafeInt" }, { "type": "null" }] }
       },
       "if": { "required": ["text"], "properties": { "text": { "const": "" } } },
       "then": { "required": ["submit"], "properties": { "submit": { "const": true } } }

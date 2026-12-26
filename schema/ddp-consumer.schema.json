@@ -116,6 +116,16 @@
         },
         {
           "type": "object",
+          "description": "Send a user-edited snapshot of the active live transcript span for an owned Capturing or Processing session. Requires the live_transcript_edit feature in hello.",
+          "required": ["op", "session", "edit"],
+          "properties": {
+            "op": { "const": "live_transcript_edit" },
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "edit": { "$ref": "ddp-common.schema.json#/$defs/LiveTranscriptEdit" }
+          }
+        },
+        {
+          "type": "object",
           "description": "Non-optimistic user intent to stop capturing and transcribe. Replies with EndReply once the Provider confirms, rejects, or times out.",
           "required": ["op", "session"],
           "properties": {
@@ -156,7 +166,8 @@
         "provider": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
         "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" },
         "status": { "$ref": "ddp-common.schema.json#/$defs/SessionStatus" },
-        "latest_transcript": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }, { "type": "null" }] }
+        "latest_transcript": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }, { "type": "null" }] },
+        "last_edit_revision": { "$ref": "ddp-common.schema.json#/$defs/NonNegativeSafeInt" }
       }
     },
     "ActiveStatusReply": {
