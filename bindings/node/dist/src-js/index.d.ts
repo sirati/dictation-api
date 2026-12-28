@@ -2,8 +2,9 @@ import type { ApplicationInfo, ConsumerEvent, DictationContext, EndReply, LiveTr
 export type { ActiveStatusReply, ApiError, ApplicationInfo, BeginReply, ConsumerCommand, ConsumerEvent, ConsumerReply, ConsumerRequest, ContextItem, DictationContext, DisconnectedEvent, EmptyOk, EndReply, EndedEvent, Endpoint, ErrorResponse, HelloReply, LiveTranscript, LiveTranscriptEdit, ProviderCommand, ProviderEvent, ProviderReply, ProviderRequest, ProviderRole, ProviderStatus, Role, SessionPhase, SessionSnapshot, SessionStatus, Transcript, Transport, VisualizationFrame, } from '../generated/protocol.js';
 export declare const PROTOCOL_MAJOR: 0;
 export declare const PROTOCOL_MINOR: 1;
-export declare const CORE_FEATURES: readonly ['visualization', 'live_transcript', 'live_transcript_edit', 'end_intent', 'context'];
-export declare const PROCESSING_FEATURES: readonly ['live_transcript', 'live_transcript_edit', 'context'];
+export declare const CORE_FEATURES: readonly ["visualization", "live_transcript", "live_transcript_edit", "end_intent", "context"];
+export declare const PROCESSING_FEATURES: readonly ["live_transcript", "live_transcript_edit", "context"];
+export declare const DEFAULT_SECURITY_LEVELS: readonly ["online", "offline"];
 export declare class DictationError extends Error {
     readonly code: string;
     constructor(code: string, message: string);
@@ -24,6 +25,7 @@ export interface ConnectOptions {
     endpoint?: string;
     socketPath?: string;
     features?: readonly string[];
+    minSecurity?: string | null;
 }
 export type ProviderConnectOptions = ConnectOptions & {
     role?: ProviderRole;
@@ -44,16 +46,25 @@ export declare class Connection {
 export declare class Consumer extends Connection {
     private _protocolMinor;
     private _features;
+    private _securityLevels;
     protected constructor(options?: ConnectOptions);
     get protocolMinor(): number;
     get features(): readonly string[];
+    get securityLevels(): readonly string[];
     static connect(application: ApplicationInfo, options?: ConnectOptions): Promise<Consumer>;
     hasFeature(feature: string): boolean;
-    start(context?: DictationContext | null): Promise<SessionSnapshot>;
+    setSecurity(minSecurity: string | null): Promise<void>;
+    start(context?: DictationContext | null, options?: {
+        minSecurity?: string | null;
+    }): Promise<SessionSnapshot>;
     accept(session: string, context?: DictationContext | null): Promise<SessionSnapshot>;
-    decline(session: string): Promise<void>;
+    decline(session: string, options?: {
+        minSecurity?: string | null;
+    }): Promise<void>;
     queryActive(): Promise<boolean>;
-    claim(context?: DictationContext | null): Promise<SessionSnapshot>;
+    claim(context?: DictationContext | null, options?: {
+        minSecurity?: string | null;
+    }): Promise<SessionSnapshot>;
     context(session: string, context: DictationContext | null): Promise<void>;
     liveTranscriptEdit(session: string, edit: LiveTranscriptEdit): Promise<void>;
     end(session: string): Promise<EndReply>;
@@ -67,9 +78,11 @@ export declare class Provider extends Connection {
     readonly role: ProviderRole;
     private _protocolMinor;
     private _features;
+    private _securityLevels;
     protected constructor(options?: ProviderConnectOptions);
     get protocolMinor(): number;
     get features(): readonly string[];
+    get securityLevels(): readonly string[];
     static connect(name: string, options?: ProviderConnectOptions): Promise<Provider>;
     static connectProcessor(name: string, options?: ConnectOptions): Promise<Provider>;
     hasFeature(feature: string): boolean;

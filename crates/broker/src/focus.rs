@@ -9,6 +9,86 @@ use std::{
     time::Instant,
 };
 
+/// Resolve the OS-verified executable path for `pid` (RFC §5.5).
+pub fn resolve_executable_path(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let text = path.to_str()?;
+        let cleaned = text.strip_suffix(" (deleted)").unwrap_or(text);
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned.to_string())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn proc_pidpath(
+                pid: libc::c_int,
+                buffer: *mut libc::c_void,
+                buffersize: u32,
+            ) -> libc::c_int;
+        }
+        let mut buf = [0u8; 4096];
+        let ret = unsafe {
+            proc_pidpath(
+                pid as libc::c_int,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() as u32,
+            )
+        };
+        if ret <= 0 {
+            return None;
+        }
+        let len = (ret as usize).min(buf.len());
+        let text = std::str::from_utf8(&buf[..len])
+            .ok()?
+            .trim_end_matches('\0');
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::{
+            Foundation::CloseHandle,
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            },
+        };
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 4096];
+        let mut len = buf.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 || len == 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
 /// Resolve the OS-verified Application Instance for `pid` (RFC §3.4, Appendix A).
 ///
 /// Processes are grouped ONLY when the OS provides a strong per-application isolation boundary
@@ -136,7 +216,8 @@ fn observe_pid_activation(core: &mut Core, pid: u32, window: String, now: Instan
         return;
     }
     let instance = core.resolve_focus_instance(pid, resolve_app_instance(pid));
-    core.observe_activation(instance, window, now);
+    let executable_path = resolve_executable_path(pid);
+    core.observe_activation_with_pid(instance, window, Some(pid), executable_path, now);
 }
 
 fn initialize_pid_focus(core: &mut Core, pid: u32, window: String, now: Instant) {
@@ -144,7 +225,8 @@ fn initialize_pid_focus(core: &mut Core, pid: u32, window: String, now: Instant)
         return;
     }
     let instance = core.resolve_focus_instance(pid, resolve_app_instance(pid));
-    core.initialize_focus(instance, window, now);
+    let executable_path = resolve_executable_path(pid);
+    core.initialize_focus_with_pid(instance, window, Some(pid), executable_path, now);
 }
 
 fn observe_pid_deactivation(core: &mut Core, pid: u32, window: &str) {

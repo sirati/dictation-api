@@ -667,3 +667,382 @@ fn structured_context_live_edit_and_multi_processor_pipeline_over_unix_ipc() {
         } if s == session
     ));
 }
+
+fn broker_exe() -> std::ffi::OsString {
+    std::env::var_os("DICTATION_BROKER_EXE")
+        .unwrap_or_else(|| env!("CARGO_BIN_EXE_dictation-broker").into())
+}
+
+fn spawn_broker_with_args(
+    home: &Path,
+    with_control: bool,
+    extra_args: &[&str],
+    extra_env: &[(&str, &Path)],
+) -> Broker {
+    let control = home.join("control.sock");
+    let mut cmd = Command::new(broker_exe());
+    cmd.arg("run")
+        .args(extra_args)
+        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+        .env("DICTATION_API_NO_DBUS", "1")
+        .env("DICTATION_API_HOME", home);
+    if with_control {
+        cmd.env("DICTATION_BROKER_TEST_CONTROL_SOCK", &control);
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let child = cmd.spawn().unwrap();
+    let endpoint = home.join("endpoint.json");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !endpoint.exists() || (with_control && !control.exists()) {
+        assert!(Instant::now() < deadline, "broker startup timed out");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    Broker {
+        child,
+        endpoint,
+        control,
+    }
+}
+
+#[test]
+fn policy_file_cli_env_and_fail_closed_startup() {
+    // 1. Invalid policy file fails closed at startup without publishing endpoint.json.
+    let bad_home = tempfile::tempdir().unwrap();
+    let bad_policy = bad_home.path().join("bad-policy.json");
+    std::fs::write(
+        &bad_policy,
+        r#"{"security_levels":["online","offline"],"provider_security":[{"name":"Bad","security":"unknown"}]}"#,
+    )
+    .unwrap();
+    let status = Command::new(broker_exe())
+        .arg("run")
+        .arg("--policy")
+        .arg(&bad_policy)
+        .env("DICTATION_API_NO_NATIVE_FOCUS", "1")
+        .env("DICTATION_API_NO_DBUS", "1")
+        .env("DICTATION_API_HOME", bad_home.path())
+        .status()
+        .unwrap();
+    assert!(
+        !status.success(),
+        "broker must fail closed on invalid policy file"
+    );
+    assert!(!bad_home.path().join("endpoint.json").exists());
+
+    // 2. Valid policy file via --policy classifies by executable_name and announces custom ladder!
+    let exe_name = std::env::current_exe()
+        .unwrap()
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let home = tempfile::tempdir().unwrap();
+    let policy_path = home.path().join("custom-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_string(&json!({
+            "security_levels": ["online", "self_hosted", "offline", "enclave"],
+            "default_provider_security": "online",
+            "provider_security": [
+                {
+                    "name": "LocalTestProvider",
+                    "executable_name": exe_name,
+                    "security": "enclave"
+                }
+            ],
+            "app_security": [
+                {
+                    "app_id": "org.test.policy_vault",
+                    "min_security": "enclave"
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let policy_str = policy_path.to_str().unwrap();
+    let broker = spawn_broker_with_args(home.path(), true, &["--policy", policy_str], &[]);
+
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.policy_vault".into(),
+            name: "Vault".into(),
+            icon_png: None,
+        },
+        Vec::new(),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    assert_eq!(
+        consumer.security_levels(),
+        &["online", "self_hosted", "offline", "enclave"]
+    );
+
+    let prov_online = Provider::connect("CloudASR", Vec::new(), Some(&broker.endpoint)).unwrap();
+    let prov_enclave =
+        Provider::connect("LocalTestProvider", Vec::new(), Some(&broker.endpoint)).unwrap();
+    assert_eq!(
+        prov_enclave.security_levels(),
+        &["online", "self_hosted", "offline", "enclave"]
+    );
+
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "vault" }),
+    );
+
+    // CloudASR (unclassified -> "online") is rejected proactively and Broker switches to LocalTestProvider ("enclave")!
+    let err = prov_online.begin().unwrap_err();
+    assert!(matches!(
+        err,
+        dictation_api::Error::Broker(ref api_err) if api_err.code == "insufficient_security"
+    ));
+
+    let switched_sid = match event_provider(&prov_enclave) {
+        ProviderEvent::StartSession {
+            session,
+            captured: false,
+            target: None,
+            context: None,
+            features,
+            reason: Some(reason),
+        } if features.is_empty() && reason == "security_switch" => session,
+        other => panic!("expected security_switch on prov_enclave, got {other:?}"),
+    };
+    prov_enclave.start_result(&switched_sid, true, None).unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer {
+            session: s,
+            provider,
+            security_level: Some(lvl),
+            ..
+        } if s == switched_sid && provider == "LocalTestProvider" && lvl == "enclave"
+    ));
+    prov_enclave.cancel(&switched_sid, None, None).unwrap();
+    drop(broker);
+
+    // 3. DICTATION_BROKER_POLICY env var also loads policy.
+    let env_home = tempfile::tempdir().unwrap();
+    let env_broker = spawn_broker_with_args(
+        env_home.path(),
+        false,
+        &[],
+        &[("DICTATION_BROKER_POLICY", &policy_path)],
+    );
+    let env_consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.env_policy".into(),
+            name: "EnvPolicy".into(),
+            icon_png: None,
+        },
+        Vec::new(),
+        Some(&env_broker.endpoint),
+    )
+    .unwrap();
+    assert_eq!(
+        env_consumer.security_levels(),
+        &["online", "self_hosted", "offline", "enclave"]
+    );
+}
+
+#[test]
+fn security_levels_test_control_reactive_switch_and_processor_gating_over_unix_ipc() {
+    let home = tempfile::tempdir().unwrap();
+    let broker = spawn_broker(home.path(), true);
+
+    control_call(
+        &broker.control,
+        json!({ "op": "set_provider_security", "provider": "OnlineCap", "security": "online" }),
+    );
+    control_call(
+        &broker.control,
+        json!({ "op": "set_provider_security", "provider": "OfflineCap", "security": "offline" }),
+    );
+    control_call(
+        &broker.control,
+        json!({ "op": "set_provider_security", "provider": "OnlineProc", "security": "online" }),
+    );
+    control_call(
+        &broker.control,
+        json!({ "op": "set_provider_security", "provider": "OfflineProc", "security": "offline" }),
+    );
+
+    let consumer = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.sec_ipc".into(),
+            name: "SecIPC".into(),
+            icon_png: None,
+        },
+        all_features(),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    assert_eq!(consumer.security_levels(), &["online", "offline"]);
+
+    let p_online = Provider::connect("OnlineCap", all_features(), Some(&broker.endpoint)).unwrap();
+    let p_offline =
+        Provider::connect("OfflineCap", all_features(), Some(&broker.endpoint)).unwrap();
+    let proc_on =
+        Provider::connect_processor("OnlineProc", all_features(), Some(&broker.endpoint)).unwrap();
+    let proc_off =
+        Provider::connect_processor("OfflineProc", all_features(), Some(&broker.endpoint)).unwrap();
+
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": std::process::id(), "app": "sec_ipc" }),
+    );
+
+    // 1. Reactive decline(min_security: "offline") aborts OnlineCap with ended(insufficient_security)
+    //    and switches to OfflineCap, which runs ONLY OfflineProc (skipping OnlineProc)!
+    let sid1 = p_online.begin().unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer {
+            session: s,
+            security_level: Some(lvl),
+            ..
+        } if s == sid1 && lvl == "online"
+    ));
+
+    consumer
+        .decline_with_security(&sid1, Some("offline".into()))
+        .unwrap();
+
+    assert!(matches!(
+        event_provider(&p_online),
+        ProviderEvent::Ended { session: s, code, .. }
+            if s == sid1 && code == "insufficient_security"
+    ));
+
+    let sid2 = match event_provider(&p_offline) {
+        ProviderEvent::StartSession {
+            session,
+            captured: false,
+            reason: Some(r),
+            ..
+        } if r == "security_switch" => session,
+        other => panic!("expected security_switch on OfflineCap, got {other:?}"),
+    };
+    p_offline.start_result(&sid2, true, None).unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Offer {
+            session: s,
+            provider,
+            security_level: Some(lvl),
+            ..
+        } if s == sid2 && provider == "OfflineCap" && lvl == "offline"
+    ));
+    let snap = consumer.accept(&sid2, None).unwrap();
+    assert_eq!(snap.security_level.as_deref(), Some("offline"));
+    assert!(matches!(
+        event_provider(&p_offline),
+        ProviderEvent::TargetUpdated { captured: true, .. }
+    ));
+
+    p_offline
+        .complete(
+            &sid2,
+            Transcript {
+                text: "confidential raw".into(),
+                submit: false,
+                acked_edit_revision: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Status { .. }
+    ));
+
+    // OfflineProc receives process_session; OnlineProc receives nothing!
+    assert!(matches!(
+        event_provider(&proc_off),
+        ProviderEvent::ProcessSession { session: s, transcript, .. }
+            if s == sid2 && transcript.text == "confidential raw"
+    ));
+    assert!(
+        proc_on.next_event(Duration::from_millis(120)).unwrap().is_none(),
+        "OnlineProc must not receive offline session"
+    );
+
+    proc_off
+        .complete(
+            &sid2,
+            Transcript {
+                text: "confidential clean".into(),
+                submit: false,
+                acked_edit_revision: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        event_consumer(&consumer),
+        ConsumerEvent::Transcript { session: s, transcript }
+            if s == sid2 && transcript.text == "confidential clean"
+    ));
+    consumer.ack(&sid2, true, None).unwrap();
+    assert!(matches!(
+        event_provider(&p_offline),
+        ProviderEvent::Finished { applied: true, .. }
+    ));
+
+    // 2. Test set_app_security + clearing via empty string on non-DDP PID.
+    let fake_pid = 999_999u32;
+    control_call(
+        &broker.control,
+        json!({ "op": "set_app_security", "pid": fake_pid, "min_security": "offline" }),
+    );
+    control_call(
+        &broker.control,
+        json!({ "op": "focus", "pid": fake_pid, "app": "non-ddp" }),
+    );
+    let err = p_online.begin().unwrap_err();
+    assert!(matches!(
+        err,
+        dictation_api::Error::Broker(ref api_err) if api_err.code == "insufficient_security"
+    ));
+    let sid3 = match event_provider(&p_offline) {
+        ProviderEvent::StartSession {
+            session,
+            reason: Some(r),
+            ..
+        } if r == "security_switch" => session,
+        other => panic!("expected security_switch for non-ddp pid, got {other:?}"),
+    };
+    p_offline.start_result(&sid3, false, None).unwrap();
+
+    control_call(
+        &broker.control,
+        json!({ "op": "set_app_security", "pid": fake_pid, "min_security": "" }),
+    );
+    let sid4 = p_online.begin().unwrap();
+    assert!(matches!(
+        event_provider(&p_online),
+        ProviderEvent::TargetUpdated { session: s, captured: false, .. } if s == sid4
+    ));
+    p_online.cancel(&sid4, None, None).unwrap();
+
+    // 3. Test set_security_levels via control socket.
+    control_call(
+        &broker.control,
+        json!({ "op": "set_security_levels", "levels": ["online", "self_hosted", "offline", "enclave"] }),
+    );
+    let c2 = Consumer::connect(
+        ApplicationInfo {
+            id: "org.test.ladder_ipc".into(),
+            name: "LadderIPC".into(),
+            icon_png: None,
+        },
+        Vec::new(),
+        Some(&broker.endpoint),
+    )
+    .unwrap();
+    assert_eq!(
+        c2.security_levels(),
+        &["online", "self_hosted", "offline", "enclave"]
+    );
+}

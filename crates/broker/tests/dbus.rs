@@ -157,6 +157,7 @@ async fn scenario() -> Result<(), Box<dyn std::error::Error>> {
                 icon_png: None,
             },
             features: Vec::new(),
+            min_security: None,
         },
     )?;
     dbus_cons.write_all(&hello_bytes)?;

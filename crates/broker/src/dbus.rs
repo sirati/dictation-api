@@ -10,7 +10,7 @@
 
 use crate::{
     core::PeerIdentity,
-    focus::{linux_process_start_time, resolve_app_instance},
+    focus::{linux_process_start_time, resolve_app_instance, resolve_executable_path},
     server::{ServerContext, attach_unix_peer},
 };
 use dictation_protocol::Role;
@@ -62,6 +62,7 @@ async fn authenticate_and_bridge(
         pid,
         start_time: linux_process_start_time(pid),
         app_instance: resolve_app_instance(pid),
+        executable_path: resolve_executable_path(pid),
     };
 
     let (broker_end, peer_end) =

@@ -6,6 +6,16 @@
 }:
 let
   cfg = config.services.dictation-api;
+  policyFile =
+    if cfg.policy != null then
+      pkgs.writeText "dictation-broker-policy.json" (builtins.toJSON cfg.policy)
+    else
+      null;
+  serviceEnvironment =
+    lib.optionalAttrs (policyFile != null) {
+      DICTATION_BROKER_POLICY = "${policyFile}";
+    }
+    // cfg.environment;
 in
 {
   options.services.dictation-api = {
@@ -18,6 +28,15 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
     };
+    policy = lib.mkOption {
+      type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+      default = null;
+      description = ''
+        Optional broker security policy serialized to JSON and passed via
+        `DICTATION_BROKER_POLICY`. Supports `security_levels`,
+        `default_provider_security`, `provider_security`, and `app_security`.
+      '';
+    };
   };
   config = lib.mkIf cfg.enable {
     environment.systemPackages = [ cfg.package ];
@@ -27,7 +46,7 @@ in
       after = [ "graphical-session.target" ];
       partOf = [ "graphical-session.target" ];
       wantedBy = [ "graphical-session.target" ];
-      environment = cfg.environment;
+      environment = serviceEnvironment;
       serviceConfig = {
         ExecStart = "${cfg.package}/bin/dictation-broker run";
         Restart = "on-failure";

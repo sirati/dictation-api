@@ -4,15 +4,15 @@ use crate::{
     FEATURE_CONTEXT, FEATURE_LIVE_TRANSCRIPT_EDIT, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TEXT_BYTES,
     MAX_CONTEXT_TOTAL_BYTES, MAX_CONTEXT_VOCABULARY, MAX_DIAGNOSTIC_MESSAGE_BYTES,
     MAX_ENDPOINT_PATH_BYTES, MAX_EXTENSION_ID_BYTES, MAX_FEATURES, MAX_IDENTIFIER_BYTES,
-    MAX_OPEN_CODE_BYTES, MAX_SAFE_INT, MAX_SESSION_ID_BYTES, MAX_VISUALIZATION_BANDS,
-    PROTOCOL_MAJOR,
+    MAX_OPEN_CODE_BYTES, MAX_SAFE_INT, MAX_SECURITY_LEVELS, MAX_SESSION_ID_BYTES,
+    MAX_VISUALIZATION_BANDS, PROTOCOL_MAJOR,
     constants::error_codes,
-    consumer::{ConsumerEvent, ConsumerRequest},
+    consumer::{ConsumerEvent, ConsumerRequest, SessionSnapshot},
     png::validate_icon_png as png_validate_icon_png,
     provider::{ProviderEvent, ProviderRequest},
     types::{
-        ApiError, ApplicationInfo, ContextItem, DictationContext, Endpoint, LiveTranscript,
-        LiveTranscriptEdit, ProviderStatus, SessionStatus, Transcript, Transport,
+        ApiError, ApplicationInfo, ContextItem, DictationContext, Endpoint, HelloReply,
+        LiveTranscript, LiveTranscriptEdit, ProviderStatus, SessionStatus, Transcript, Transport,
         VisualizationFrame,
     },
 };
@@ -281,6 +281,67 @@ pub fn validate_feature_list(features: &[String]) -> Result<(), ValidationError>
                 format!("duplicate feature '{feature}'"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// Validate `SecurityLevelList`: `1..=MAX_SECURITY_LEVELS` (64) unique valid `OpenCode` entries (RFC §5.5).
+pub fn validate_security_level_list(
+    levels: &[String],
+    field: &'static str,
+) -> Result<(), ValidationError> {
+    if levels.is_empty() || levels.len() > MAX_SECURITY_LEVELS {
+        return Err(ValidationError::new(
+            field,
+            format!(
+                "security level list length must be in 1..={MAX_SECURITY_LEVELS}, got {}",
+                levels.len()
+            ),
+        ));
+    }
+    let mut seen = HashSet::with_capacity(levels.len());
+    for level in levels {
+        validate_open_code(level).map_err(|e| ValidationError::new(field, e.detail))?;
+        if !seen.insert(level.as_str()) {
+            return Err(ValidationError::new(
+                field,
+                format!("duplicate security level '{level}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a `HelloReply` payload against DDP 0.1 schema and bounds (RFC §4.1, §5.5).
+pub fn validate_hello_reply(reply: &HelloReply) -> Result<(), ValidationError> {
+    if reply.major != PROTOCOL_MAJOR {
+        return Err(ValidationError::new(
+            "major",
+            format!("expected major {PROTOCOL_MAJOR}, got {}", reply.major),
+        ));
+    }
+    validate_feature_list(&reply.features)?;
+    if let Some(levels) = &reply.security_levels {
+        validate_security_level_list(levels, "security_levels")?;
+    }
+    Ok(())
+}
+
+/// Validate a `SessionSnapshot` reply against DDP 0.1 schema and bounds (RFC §6.4).
+pub fn validate_session_snapshot(snapshot: &SessionSnapshot) -> Result<(), ValidationError> {
+    validate_session_id(&snapshot.session)?;
+    validate_bounded_no_control(&snapshot.provider, MAX_IDENTIFIER_BYTES, "provider")?;
+    if let Some(level) = &snapshot.security_level {
+        validate_open_code(level)
+            .map_err(|e| ValidationError::new("security_level", e.detail))?;
+    }
+    validate_feature_list(&snapshot.features)?;
+    validate_session_status(&snapshot.status)?;
+    if let Some(live) = &snapshot.latest_transcript {
+        validate_live_transcript(live)?;
+    }
+    if let Some(rev) = snapshot.last_edit_revision {
+        validate_non_negative_safe_int(rev, "last_edit_revision")?;
     }
     Ok(())
 }
@@ -583,6 +644,7 @@ pub fn validate_consumer_request(req: &ConsumerRequest) -> Result<(), Validation
             minor: _,
             application,
             features,
+            min_security,
         } => {
             if *major != PROTOCOL_MAJOR {
                 return Err(ValidationError::new(
@@ -592,10 +654,31 @@ pub fn validate_consumer_request(req: &ConsumerRequest) -> Result<(), Validation
             }
             validate_application_info(application)?;
             validate_feature_list(features)?;
+            if let Some(level) = min_security {
+                validate_open_code(level)
+                    .map_err(|e| ValidationError::new("min_security", e.detail))?;
+            }
         }
-        ConsumerRequest::Start { context } | ConsumerRequest::Claim { context } => {
+        ConsumerRequest::SetSecurity { min_security } => {
+            if let Some(level) = min_security {
+                validate_open_code(level)
+                    .map_err(|e| ValidationError::new("min_security", e.detail))?;
+            }
+        }
+        ConsumerRequest::Start {
+            context,
+            min_security,
+        }
+        | ConsumerRequest::Claim {
+            context,
+            min_security,
+        } => {
             if let Some(ctx) = context {
                 validate_dictation_context(ctx)?;
+            }
+            if let Some(level) = min_security {
+                validate_open_code(level)
+                    .map_err(|e| ValidationError::new("min_security", e.detail))?;
             }
         }
         ConsumerRequest::Accept { session, context } => {
@@ -604,7 +687,17 @@ pub fn validate_consumer_request(req: &ConsumerRequest) -> Result<(), Validation
                 validate_dictation_context(ctx)?;
             }
         }
-        ConsumerRequest::Decline { session } | ConsumerRequest::End { session } => {
+        ConsumerRequest::Decline {
+            session,
+            min_security,
+        } => {
+            validate_session_id(session)?;
+            if let Some(level) = min_security {
+                validate_open_code(level)
+                    .map_err(|e| ValidationError::new("min_security", e.detail))?;
+            }
+        }
+        ConsumerRequest::End { session } => {
             validate_session_id(session)?;
         }
         ConsumerRequest::QueryActive => {}
@@ -740,10 +833,15 @@ pub fn validate_consumer_event(event: &ConsumerEvent) -> Result<(), ValidationEr
         ConsumerEvent::Offer {
             session,
             provider,
+            security_level,
             features,
         } => {
             validate_session_id(session)?;
             validate_bounded_no_control(provider, MAX_IDENTIFIER_BYTES, "provider")?;
+            if let Some(level) = security_level {
+                validate_open_code(level)
+                    .map_err(|e| ValidationError::new("security_level", e.detail))?;
+            }
             validate_feature_list(features)?;
         }
         ConsumerEvent::Visualization { session, frame } => {
@@ -843,8 +941,20 @@ pub fn validate_provider_event(event: &ProviderEvent) -> Result<(), ValidationEr
             target,
             context,
             features,
+            reason,
+        } => {
+            validate_target_binding(
+                session,
+                *captured,
+                target.as_ref(),
+                context.as_ref(),
+                features,
+            )?;
+            if let Some(r) = reason {
+                validate_open_code(r).map_err(|e| ValidationError::new("reason", e.detail))?;
+            }
         }
-        | ProviderEvent::TargetUpdated {
+        ProviderEvent::TargetUpdated {
             session,
             captured,
             target,

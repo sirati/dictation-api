@@ -2,7 +2,7 @@
 
 use crate::{
     constants::status_states,
-    validation::{ValidationError, validate_endpoint},
+    validation::{ValidationError, validate_endpoint, validate_hello_reply},
 };
 use serde::{Deserialize, Deserializer, Serialize};
 use ts_rs::TS;
@@ -340,12 +340,21 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-/// Reply payload to `hello` on both Consumer and Provider connections (RFC §4.1).
+/// Reply payload to `hello` on both Consumer and Provider connections (RFC §4.1, §5.5).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, TS)]
 pub struct HelloReply {
     pub major: u32,
     pub minor: u32,
     pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_levels: Option<Vec<String>>,
+}
+
+impl HelloReply {
+    /// Validate this `hello` reply against DDP 0.1 schema and bounds (RFC §4.1, §5.5).
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        validate_hello_reply(self)
+    }
 }
 
 /// Empty success payload `{}` for commands without reply fields.

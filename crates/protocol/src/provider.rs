@@ -246,6 +246,8 @@ pub enum ProviderEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<DictationContext>,
         features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     ProcessSession {
         session: String,
@@ -316,6 +318,8 @@ enum ProviderEventWire {
         #[serde(default)]
         context: Option<DictationContext>,
         features: Vec<String>,
+        #[serde(default)]
+        reason: Option<String>,
     },
     ProcessSession {
         session: String,
@@ -385,12 +389,14 @@ impl<'de> Deserialize<'de> for ProviderEvent {
                 target,
                 context,
                 features,
+                reason,
             } => Self::StartSession {
                 session,
                 captured,
                 target,
                 context,
                 features,
+                reason,
             },
             ProviderEventWire::ProcessSession {
                 session,

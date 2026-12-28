@@ -27,11 +27,12 @@ pub use validation::{
     ValidationError, intersect_features, validate_application_info, validate_consumer_event,
     validate_consumer_request, validate_context_item, validate_context_text,
     validate_diagnostic_message, validate_dictation_context, validate_endpoint,
-    validate_extension_id, validate_feature_id, validate_feature_list, validate_icon_png,
-    validate_live_transcript, validate_live_transcript_edit, validate_non_empty_identifier,
-    validate_non_negative_safe_int, validate_normalized_unit, validate_open_code,
-    validate_positive_safe_int, validate_provider_event, validate_provider_request,
-    validate_provider_status, validate_session_id, validate_session_status, validate_transcript,
+    validate_extension_id, validate_feature_id, validate_feature_list, validate_hello_reply,
+    validate_icon_png, validate_live_transcript, validate_live_transcript_edit,
+    validate_non_empty_identifier, validate_non_negative_safe_int, validate_normalized_unit,
+    validate_open_code, validate_positive_safe_int, validate_provider_event,
+    validate_provider_request, validate_provider_status, validate_security_level_list,
+    validate_session_id, validate_session_snapshot, validate_session_status, validate_transcript,
     validate_visualization_frame,
 };
 
@@ -129,6 +130,18 @@ mod tests {
         assert_eq!(MAX_CONTEXT_TOTAL_BYTES, 65_536);
         assert_eq!(MAX_CONTEXT_VOCABULARY, 128);
         assert_eq!(MAX_FEATURES, 64);
+        assert_eq!(MAX_SECURITY_LEVELS, 64);
+        assert_eq!(
+            DEFAULT_SECURITY_LEVELS,
+            &[security_levels::ONLINE, security_levels::OFFLINE]
+        );
+        assert_eq!(security_levels::ONLINE, "online");
+        assert_eq!(security_levels::OFFLINE, "offline");
+        assert_eq!(start_reasons::CONSUMER_START, "consumer_start");
+        assert_eq!(start_reasons::BROKER_TRIGGER, "broker_trigger");
+        assert_eq!(start_reasons::SECURITY_SWITCH, "security_switch");
+        assert_eq!(error_codes::INSUFFICIENT_SECURITY, "insufficient_security");
+        assert_eq!(ended_codes::INSUFFICIENT_SECURITY, "insufficient_security");
         assert_eq!(
             CORE_FEATURES,
             &[
@@ -493,7 +506,10 @@ mod tests {
         let raw = parse_raw_command(extra_fields).unwrap();
         assert_eq!(
             raw.parse_consumer_request().unwrap(),
-            ConsumerRequest::Start { context: None }
+            ConsumerRequest::Start {
+                context: None,
+                min_security: None,
+            }
         );
     }
 
@@ -627,6 +643,14 @@ mod tests {
         assert!(ts.contains("live_transcript_edit"));
         assert!(ts.contains("acked_edit_revision"));
         assert!(ts.contains("last_edit_revision"));
+        assert!(ts.contains("set_security"));
+        assert!(
+            ts.contains("min_security: string | null"),
+            "missing required nullable min_security for set_security in protocol.ts:\n{ts}"
+        );
+        assert!(ts.contains("security_levels"));
+        assert!(ts.contains("security_level"));
+        assert!(ts.contains("reason"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -857,6 +881,7 @@ mod tests {
         let snap = SessionSnapshot {
             session: "s-1".into(),
             provider: "ASR".into(),
+            security_level: None,
             features: vec![FEATURE_LIVE_TRANSCRIPT.into(), FEATURE_LIVE_TRANSCRIPT_EDIT.into()],
             status: SessionStatus::initial_capturing(),
             latest_transcript: None,
@@ -1097,5 +1122,331 @@ mod tests {
             message: None,
         };
         assert!(validate_provider_event(&fin_bad).is_err());
+    }
+
+    #[test]
+    fn security_level_list_and_hello_reply_validation() {
+        // Valid default and custom ordered lists
+        let default_levels: Vec<String> = DEFAULT_SECURITY_LEVELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(validate_security_level_list(&default_levels, "security_levels").is_ok());
+
+        let custom = vec![
+            "online".to_string(),
+            "self_hosted".to_string(),
+            "offline".to_string(),
+            "hardware_isolated".to_string(),
+        ];
+        assert!(validate_security_level_list(&custom, "security_levels").is_ok());
+
+        // Single-entry and exact MAX_SECURITY_LEVELS (64) boundary pass
+        assert!(validate_security_level_list(&["offline".into()], "security_levels").is_ok());
+        let exact_max: Vec<String> = (0..MAX_SECURITY_LEVELS)
+            .map(|i| format!("level_{i}"))
+            .collect();
+        assert!(validate_security_level_list(&exact_max, "security_levels").is_ok());
+
+        // Empty list fails
+        assert!(validate_security_level_list(&[], "security_levels").is_err());
+
+        // Exceeding MAX_SECURITY_LEVELS (65) fails
+        let over_max: Vec<String> = (0..=MAX_SECURITY_LEVELS)
+            .map(|i| format!("level_{i}"))
+            .collect();
+        assert!(validate_security_level_list(&over_max, "security_levels").is_err());
+
+        // Duplicate entries fail
+        assert!(
+            validate_security_level_list(&["online".into(), "online".into()], "security_levels")
+                .is_err()
+        );
+
+        // Non-OpenCode entries fail
+        assert!(validate_security_level_list(&["Offline".into()], "security_levels").is_err());
+        assert!(validate_security_level_list(&["off-line".into()], "security_levels").is_err());
+        assert!(validate_security_level_list(&["1offline".into()], "security_levels").is_err());
+
+        // HelloReply serialization omits None and validates Some
+        let reply_without = HelloReply {
+            major: 0,
+            minor: 1,
+            features: vec![FEATURE_CONTEXT.into()],
+            security_levels: None,
+        };
+        assert!(reply_without.validate().is_ok());
+        let json_without = serde_json::to_string(&reply_without).unwrap();
+        assert!(!json_without.contains("security_levels"));
+        assert_eq!(
+            serde_json::from_str::<HelloReply>(&json_without).unwrap(),
+            reply_without
+        );
+
+        let reply_with = HelloReply {
+            major: 0,
+            minor: 1,
+            features: vec![],
+            security_levels: Some(custom),
+        };
+        assert!(reply_with.validate().is_ok());
+        let json_with = serde_json::to_string(&reply_with).unwrap();
+        assert!(json_with.contains(r#""security_levels":["online","self_hosted","offline","hardware_isolated"]"#));
+        assert_eq!(
+            serde_json::from_str::<HelloReply>(&json_with).unwrap(),
+            reply_with
+        );
+
+        let reply_bad = HelloReply {
+            major: 0,
+            minor: 1,
+            features: vec![],
+            security_levels: Some(vec![]),
+        };
+        assert!(reply_bad.validate().is_err());
+    }
+
+    #[test]
+    fn consumer_security_requests_and_set_security_required_key() {
+        // set_security with value round-trips
+        let set_offline = ConsumerRequest::SetSecurity {
+            min_security: Some(security_levels::OFFLINE.into()),
+        };
+        let encoded = encode_command(1, &set_offline).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains(r#""min_security":"offline""#), "got: {text}");
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.op, "set_security");
+        assert_eq!(raw.parse_consumer_request().unwrap(), set_offline);
+
+        // set_security with None MUST include explicit "min_security": null on the wire
+        let clear = ConsumerRequest::SetSecurity { min_security: None };
+        let encoded = encode_command(2, &clear).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains(r#""min_security":null"#), "got: {text}");
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.parse_consumer_request().unwrap(), clear);
+
+        // set_security missing "min_security" key MUST fail with InvalidArgument
+        let missing_key = br#"{"id":3,"op":"set_security"}"#;
+        let raw = parse_raw_command(missing_key).unwrap();
+        assert!(matches!(
+            raw.parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+        assert!(serde_json::from_slice::<ConsumerCommand>(missing_key).is_err());
+
+        // set_security with invalid OpenCode fails with InvalidArgument
+        let bad_code = br#"{"id":4,"op":"set_security","min_security":"Offline!"}"#;
+        let raw = parse_raw_command(bad_code).unwrap();
+        assert!(matches!(
+            raw.parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+
+        // hello, start, decline, claim with min_security round-trip and validate OpenCode
+        let hello_req = ConsumerRequest::Hello {
+            major: 0,
+            minor: 1,
+            application: ApplicationInfo {
+                id: "org.example.app".into(),
+                name: "App".into(),
+                icon_png: None,
+            },
+            features: vec![],
+            min_security: Some(security_levels::OFFLINE.into()),
+        };
+        let encoded = encode_command(5, &hello_req).unwrap();
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.parse_consumer_request().unwrap(), hello_req);
+
+        let hello_null_sec = br#"{"id":5,"op":"hello","major":0,"minor":1,"application":{"id":"app","name":"App"},"min_security":null}"#;
+        assert!(matches!(
+            parse_raw_command(hello_null_sec)
+                .unwrap()
+                .parse_consumer_request()
+                .unwrap(),
+            ConsumerRequest::Hello {
+                min_security: None,
+                ..
+            }
+        ));
+
+        let hello_bad_sec = br#"{"id":5,"op":"hello","major":0,"minor":1,"application":{"id":"app","name":"App"},"min_security":"BAD"}"#;
+        assert!(matches!(
+            parse_raw_command(hello_bad_sec)
+                .unwrap()
+                .parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+
+        let start_req = ConsumerRequest::Start {
+            context: None,
+            min_security: Some(security_levels::OFFLINE.into()),
+        };
+        let encoded = encode_command(6, &start_req).unwrap();
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.parse_consumer_request().unwrap(), start_req);
+        let start_bad = br#"{"id":6,"op":"start","min_security":"1bad"}"#;
+        assert!(matches!(
+            parse_raw_command(start_bad)
+                .unwrap()
+                .parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+
+        let decline_req = ConsumerRequest::Decline {
+            session: "s-1".into(),
+            min_security: Some(security_levels::OFFLINE.into()),
+        };
+        let encoded = encode_command(7, &decline_req).unwrap();
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.parse_consumer_request().unwrap(), decline_req);
+        let decline_no_sec = ConsumerRequest::Decline {
+            session: "s-1".into(),
+            min_security: None,
+        };
+        let decline_json = serde_json::to_string(&decline_no_sec).unwrap();
+        assert!(!decline_json.contains("min_security"));
+        let decline_bad = br#"{"id":7,"op":"decline","session":"s-1","min_security":"Bad-Code"}"#;
+        assert!(matches!(
+            parse_raw_command(decline_bad)
+                .unwrap()
+                .parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+
+        let claim_req = ConsumerRequest::Claim {
+            context: None,
+            min_security: Some(security_levels::OFFLINE.into()),
+        };
+        let encoded = encode_command(8, &claim_req).unwrap();
+        let raw = parse_raw_command(&encoded[..encoded.len() - 1]).unwrap();
+        assert_eq!(raw.parse_consumer_request().unwrap(), claim_req);
+        let claim_bad = br#"{"id":8,"op":"claim","min_security":""}"#;
+        assert!(matches!(
+            parse_raw_command(claim_bad)
+                .unwrap()
+                .parse_consumer_request(),
+            Err(CommandParseError::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
+    fn security_level_on_offer_snapshot_and_start_session_reason() {
+        // Offer with security_level
+        let offer = ConsumerEvent::Offer {
+            session: "s-1".into(),
+            provider: "Cloud ASR".into(),
+            security_level: Some(security_levels::ONLINE.into()),
+            features: vec![FEATURE_LIVE_TRANSCRIPT.into()],
+        };
+        assert!(validate_consumer_event(&offer).is_ok());
+        let encoded = encode_event(&offer).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ConsumerEvent>(&encoded[..encoded.len() - 1]).unwrap(),
+            offer
+        );
+
+        // Offer omitting security_level still deserializes and skips None on serialize
+        let offer_legacy = ConsumerEvent::Offer {
+            session: "s-1".into(),
+            provider: "Cloud ASR".into(),
+            security_level: None,
+            features: vec![],
+        };
+        assert!(validate_consumer_event(&offer_legacy).is_ok());
+        let legacy_json = serde_json::to_string(&offer_legacy).unwrap();
+        assert!(!legacy_json.contains("security_level"));
+        assert_eq!(
+            serde_json::from_str::<ConsumerEvent>(&legacy_json).unwrap(),
+            offer_legacy
+        );
+
+        // Offer with invalid security_level fails validation
+        let offer_bad = ConsumerEvent::Offer {
+            session: "s-1".into(),
+            provider: "Cloud ASR".into(),
+            security_level: Some("NotValid".into()),
+            features: vec![],
+        };
+        assert!(validate_consumer_event(&offer_bad).is_err());
+
+        // SessionSnapshot with and without security_level
+        let snap = SessionSnapshot {
+            session: "s-1".into(),
+            provider: "Local ASR".into(),
+            security_level: Some(security_levels::OFFLINE.into()),
+            features: vec![],
+            status: SessionStatus::initial_capturing(),
+            latest_transcript: None,
+            last_edit_revision: None,
+        };
+        assert!(validate_session_snapshot(&snap).is_ok());
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        assert!(snap_json.contains(r#""security_level":"offline""#));
+        assert_eq!(
+            serde_json::from_str::<SessionSnapshot>(&snap_json).unwrap(),
+            snap
+        );
+
+        let snap_bad = SessionSnapshot {
+            security_level: Some("BAD".into()),
+            ..snap
+        };
+        assert!(validate_session_snapshot(&snap_bad).is_err());
+
+        // ProviderEvent::StartSession with reason (including security_switch, null, omitted, invalid)
+        let start_switch = ProviderEvent::StartSession {
+            session: "s-2".into(),
+            captured: false,
+            target: None,
+            context: None,
+            features: vec![],
+            reason: Some(start_reasons::SECURITY_SWITCH.into()),
+        };
+        assert!(validate_provider_event(&start_switch).is_ok());
+        let encoded = encode_event(&start_switch).unwrap();
+        let text = std::str::from_utf8(&encoded).unwrap();
+        assert!(text.contains(r#""reason":"security_switch""#), "got: {text}");
+        assert_eq!(
+            serde_json::from_slice::<ProviderEvent>(&encoded[..encoded.len() - 1]).unwrap(),
+            start_switch
+        );
+
+        let start_no_reason = ProviderEvent::StartSession {
+            session: "s-2".into(),
+            captured: false,
+            target: None,
+            context: None,
+            features: vec![],
+            reason: None,
+        };
+        assert!(validate_provider_event(&start_no_reason).is_ok());
+        let no_reason_json = serde_json::to_string(&start_no_reason).unwrap();
+        assert!(!no_reason_json.contains("reason"));
+        assert_eq!(
+            serde_json::from_str::<ProviderEvent>(&no_reason_json).unwrap(),
+            start_no_reason
+        );
+
+        // Explicit null reason deserializes to None
+        let null_reason_json =
+            r#"{"event":"start_session","session":"s-2","captured":false,"features":[],"reason":null}"#;
+        assert_eq!(
+            serde_json::from_str::<ProviderEvent>(null_reason_json).unwrap(),
+            start_no_reason
+        );
+
+        // Invalid OpenCode reason rejected by validate_provider_event
+        let start_bad_reason = ProviderEvent::StartSession {
+            session: "s-2".into(),
+            captured: false,
+            target: None,
+            context: None,
+            features: vec![],
+            reason: Some("Security-Switch".into()),
+        };
+        assert!(validate_provider_event(&start_bad_reason).is_err());
     }
 }

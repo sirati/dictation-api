@@ -15,6 +15,7 @@ export const PROCESSING_FEATURES = [
     'live_transcript_edit',
     'context',
 ];
+export const DEFAULT_SECURITY_LEVELS = ['online', 'offline'];
 const API_ERROR_PREFIX = 'DDP_API_ERROR:';
 const DISCONNECTED_PREFIX = 'DDP_DISCONNECTED:';
 const TIMEOUT_PREFIX = 'DDP_TIMEOUT:';
@@ -154,6 +155,7 @@ export class Connection {
 export class Consumer extends Connection {
     _protocolMinor = 0;
     _features = [];
+    _securityLevels = DEFAULT_SECURITY_LEVELS;
     constructor(options) {
         super('consumer', options);
     }
@@ -162,6 +164,9 @@ export class Consumer extends Connection {
     }
     get features() {
         return this._features;
+    }
+    get securityLevels() {
+        return this._securityLevels;
     }
     static async connect(application, options) {
         const consumer = new Consumer(options);
@@ -175,12 +180,18 @@ export class Consumer extends Connection {
             if (options?.features && options.features.length > 0) {
                 req.features = [...options.features];
             }
+            if (options?.minSecurity !== undefined) {
+                req.min_security = options.minSecurity;
+            }
             const reply = await consumer.request(req);
             if (reply.major !== PROTOCOL_MAJOR) {
                 throw new DictationError('unsupported_version', `unsupported broker major version ${reply.major}`);
             }
             consumer._protocolMinor = reply.minor;
             consumer._features = Object.freeze([...reply.features]);
+            consumer._securityLevels = Object.freeze([
+                ...(reply.security_levels ?? DEFAULT_SECURITY_LEVELS),
+            ]);
             return consumer;
         }
         catch (err) {
@@ -191,10 +202,16 @@ export class Consumer extends Connection {
     hasFeature(feature) {
         return this._features.includes(feature);
     }
-    async start(context) {
+    async setSecurity(minSecurity) {
+        await this.request({ op: 'set_security', min_security: minSecurity ?? null });
+    }
+    async start(context, options) {
         const req = { op: 'start' };
         if (context !== undefined) {
             req.context = context;
+        }
+        if (options?.minSecurity !== undefined) {
+            req.min_security = options.minSecurity;
         }
         return this.request(req);
     }
@@ -205,17 +222,24 @@ export class Consumer extends Connection {
         }
         return this.request(req);
     }
-    async decline(session) {
-        await this.request({ op: 'decline', session });
+    async decline(session, options) {
+        const req = { op: 'decline', session };
+        if (options?.minSecurity !== undefined) {
+            req.min_security = options.minSecurity;
+        }
+        await this.request(req);
     }
     async queryActive() {
         const reply = await this.request({ op: 'query_active' });
         return reply.active;
     }
-    async claim(context) {
+    async claim(context, options) {
         const req = { op: 'claim' };
         if (context !== undefined) {
             req.context = context;
+        }
+        if (options?.minSecurity !== undefined) {
+            req.min_security = options.minSecurity;
         }
         return this.request(req);
     }
@@ -290,6 +314,7 @@ export class Provider extends Connection {
     role;
     _protocolMinor = 0;
     _features = [];
+    _securityLevels = DEFAULT_SECURITY_LEVELS;
     constructor(options) {
         super('provider', options);
         this.role = options?.role ?? 'capture';
@@ -299,6 +324,9 @@ export class Provider extends Connection {
     }
     get features() {
         return this._features;
+    }
+    get securityLevels() {
+        return this._securityLevels;
     }
     static async connect(name, options) {
         const provider = new Provider(options);
@@ -321,6 +349,9 @@ export class Provider extends Connection {
             }
             provider._protocolMinor = reply.minor;
             provider._features = Object.freeze([...reply.features]);
+            provider._securityLevels = Object.freeze([
+                ...(reply.security_levels ?? DEFAULT_SECURITY_LEVELS),
+            ]);
             return provider;
         }
         catch (err) {

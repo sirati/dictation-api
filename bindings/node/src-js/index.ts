@@ -73,6 +73,8 @@ export const PROCESSING_FEATURES = [
   'context',
 ] as const;
 
+export const DEFAULT_SECURITY_LEVELS = ['online', 'offline'] as const;
+
 const API_ERROR_PREFIX = 'DDP_API_ERROR:';
 const DISCONNECTED_PREFIX = 'DDP_DISCONNECTED:';
 const TIMEOUT_PREFIX = 'DDP_TIMEOUT:';
@@ -183,6 +185,7 @@ export interface ConnectOptions {
   endpoint?: string;
   socketPath?: string;
   features?: readonly string[];
+  minSecurity?: string | null;
 }
 
 export type ProviderConnectOptions = ConnectOptions & {
@@ -242,6 +245,7 @@ export class Connection {
 export class Consumer extends Connection {
   private _protocolMinor = 0;
   private _features: readonly string[] = [];
+  private _securityLevels: readonly string[] = DEFAULT_SECURITY_LEVELS;
 
   protected constructor(options?: ConnectOptions) {
     super('consumer', options);
@@ -253,6 +257,10 @@ export class Consumer extends Connection {
 
   get features(): readonly string[] {
     return this._features;
+  }
+
+  get securityLevels(): readonly string[] {
+    return this._securityLevels;
   }
 
   static async connect(
@@ -270,6 +278,9 @@ export class Consumer extends Connection {
       if (options?.features && options.features.length > 0) {
         req.features = [...options.features];
       }
+      if (options?.minSecurity !== undefined) {
+        req.min_security = options.minSecurity;
+      }
       const reply = await consumer.request<HelloReply>(req);
       if (reply.major !== PROTOCOL_MAJOR) {
         throw new DictationError(
@@ -279,6 +290,9 @@ export class Consumer extends Connection {
       }
       consumer._protocolMinor = reply.minor;
       consumer._features = Object.freeze([...reply.features]);
+      consumer._securityLevels = Object.freeze([
+        ...(reply.security_levels ?? DEFAULT_SECURITY_LEVELS),
+      ]);
       return consumer;
     } catch (err) {
       consumer.close();
@@ -290,10 +304,20 @@ export class Consumer extends Connection {
     return this._features.includes(feature);
   }
 
-  async start(context?: DictationContext | null): Promise<SessionSnapshot> {
+  async setSecurity(minSecurity: string | null): Promise<void> {
+    await this.request({ op: 'set_security', min_security: minSecurity ?? null });
+  }
+
+  async start(
+    context?: DictationContext | null,
+    options?: { minSecurity?: string | null },
+  ): Promise<SessionSnapshot> {
     const req: Record<string, unknown> = { op: 'start' };
     if (context !== undefined) {
       req.context = context;
+    }
+    if (options?.minSecurity !== undefined) {
+      req.min_security = options.minSecurity;
     }
     return this.request<SessionSnapshot>(req);
   }
@@ -309,8 +333,15 @@ export class Consumer extends Connection {
     return this.request<SessionSnapshot>(req);
   }
 
-  async decline(session: string): Promise<void> {
-    await this.request({ op: 'decline', session });
+  async decline(
+    session: string,
+    options?: { minSecurity?: string | null },
+  ): Promise<void> {
+    const req: Record<string, unknown> = { op: 'decline', session };
+    if (options?.minSecurity !== undefined) {
+      req.min_security = options.minSecurity;
+    }
+    await this.request(req);
   }
 
   async queryActive(): Promise<boolean> {
@@ -318,10 +349,16 @@ export class Consumer extends Connection {
     return reply.active;
   }
 
-  async claim(context?: DictationContext | null): Promise<SessionSnapshot> {
+  async claim(
+    context?: DictationContext | null,
+    options?: { minSecurity?: string | null },
+  ): Promise<SessionSnapshot> {
     const req: Record<string, unknown> = { op: 'claim' };
     if (context !== undefined) {
       req.context = context;
+    }
+    if (options?.minSecurity !== undefined) {
+      req.min_security = options.minSecurity;
     }
     return this.request<SessionSnapshot>(req);
   }
@@ -414,6 +451,7 @@ export class Provider extends Connection {
   readonly role: ProviderRole;
   private _protocolMinor = 0;
   private _features: readonly string[] = [];
+  private _securityLevels: readonly string[] = DEFAULT_SECURITY_LEVELS;
 
   protected constructor(options?: ProviderConnectOptions) {
     super('provider', options);
@@ -426,6 +464,10 @@ export class Provider extends Connection {
 
   get features(): readonly string[] {
     return this._features;
+  }
+
+  get securityLevels(): readonly string[] {
+    return this._securityLevels;
   }
 
   static async connect(
@@ -455,6 +497,9 @@ export class Provider extends Connection {
       }
       provider._protocolMinor = reply.minor;
       provider._features = Object.freeze([...reply.features]);
+      provider._securityLevels = Object.freeze([
+        ...(reply.security_levels ?? DEFAULT_SECURITY_LEVELS),
+      ]);
       return provider;
     } catch (err) {
       provider.close();

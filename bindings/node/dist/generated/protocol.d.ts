@@ -75,6 +75,7 @@ export type HelloReply = {
     major: number;
     minor: number;
     features: Array<string>;
+    security_levels?: Array<string> | null;
 };
 export type EmptyOk = Record<string, never>;
 export type ErrorResponse = {
@@ -93,6 +94,7 @@ export type DisconnectedEvent = {
 export type SessionSnapshot = {
     session: string;
     provider: string;
+    security_level?: string | null;
     features: Array<string>;
     status: SessionStatus;
     latest_transcript?: LiveTranscript | null;
@@ -112,9 +114,17 @@ export type ConsumerRequest = {
     minor: number;
     application: ApplicationInfo;
     features?: Array<string>;
+    min_security?: string | null;
+} | {
+    "op": "set_security";
+    /**
+     * Required on the wire even when `null` (clears standing `min_security`).
+     */
+    min_security: string | null;
 } | {
     "op": "start";
     context?: DictationContext | null;
+    min_security?: string | null;
 } | {
     "op": "accept";
     session: string;
@@ -122,11 +132,13 @@ export type ConsumerRequest = {
 } | {
     "op": "decline";
     session: string;
+    min_security?: string | null;
 } | {
     "op": "query_active";
 } | {
     "op": "claim";
     context?: DictationContext | null;
+    min_security?: string | null;
 } | {
     "op": "context";
     session: string;
@@ -160,9 +172,17 @@ export type ConsumerCommand = {
     minor: number;
     application: ApplicationInfo;
     features?: Array<string>;
+    min_security?: string | null;
+} | {
+    "op": "set_security";
+    /**
+     * Required on the wire even when `null` (clears standing `min_security`).
+     */
+    min_security: string | null;
 } | {
     "op": "start";
     context?: DictationContext | null;
+    min_security?: string | null;
 } | {
     "op": "accept";
     session: string;
@@ -170,11 +190,13 @@ export type ConsumerCommand = {
 } | {
     "op": "decline";
     session: string;
+    min_security?: string | null;
 } | {
     "op": "query_active";
 } | {
     "op": "claim";
     context?: DictationContext | null;
+    min_security?: string | null;
 } | {
     "op": "context";
     session: string;
@@ -205,6 +227,7 @@ export type ConsumerEvent = {
     "event": "offer";
     session: string;
     provider: string;
+    security_level?: string | null;
     features: Array<string>;
 } | {
     "event": "visualization";
@@ -342,6 +365,7 @@ export type ProviderEvent = {
     target?: ApplicationInfo | null;
     context?: DictationContext | null;
     features: Array<string>;
+    reason?: string | null;
 } | {
     "event": "process_session";
     session: string;

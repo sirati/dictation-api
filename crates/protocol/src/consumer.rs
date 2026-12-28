@@ -12,6 +12,8 @@ use ts_rs::TS;
 pub struct SessionSnapshot {
     pub session: String,
     pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_level: Option<String>,
     pub features: Vec<String>,
     pub status: SessionStatus,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -47,10 +49,18 @@ pub enum ConsumerRequest {
         application: ApplicationInfo,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         features: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_security: Option<String>,
+    },
+    SetSecurity {
+        /// Required on the wire even when `null` (clears standing `min_security`).
+        min_security: Option<String>,
     },
     Start {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<DictationContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_security: Option<String>,
     },
     Accept {
         session: String,
@@ -59,11 +69,15 @@ pub enum ConsumerRequest {
     },
     Decline {
         session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_security: Option<String>,
     },
     QueryActive,
     Claim {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context: Option<DictationContext>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_security: Option<String>,
     },
     Context {
         session: String,
@@ -101,10 +115,18 @@ enum ConsumerRequestWire {
         application: ApplicationInfo,
         #[serde(default)]
         features: Vec<String>,
+        #[serde(default)]
+        min_security: Option<String>,
+    },
+    SetSecurity {
+        #[serde(deserialize_with = "deserialize_required_nullable")]
+        min_security: Option<String>,
     },
     Start {
         #[serde(default)]
         context: Option<DictationContext>,
+        #[serde(default)]
+        min_security: Option<String>,
     },
     Accept {
         session: String,
@@ -113,11 +135,15 @@ enum ConsumerRequestWire {
     },
     Decline {
         session: String,
+        #[serde(default)]
+        min_security: Option<String>,
     },
     QueryActive,
     Claim {
         #[serde(default)]
         context: Option<DictationContext>,
+        #[serde(default)]
+        min_security: Option<String>,
     },
     Context {
         session: String,
@@ -157,17 +183,38 @@ impl<'de> Deserialize<'de> for ConsumerRequest {
                 minor,
                 application,
                 features,
+                min_security,
             } => Self::Hello {
                 major,
                 minor,
                 application,
                 features,
+                min_security,
             },
-            ConsumerRequestWire::Start { context } => Self::Start { context },
+            ConsumerRequestWire::SetSecurity { min_security } => Self::SetSecurity { min_security },
+            ConsumerRequestWire::Start {
+                context,
+                min_security,
+            } => Self::Start {
+                context,
+                min_security,
+            },
             ConsumerRequestWire::Accept { session, context } => Self::Accept { session, context },
-            ConsumerRequestWire::Decline { session } => Self::Decline { session },
+            ConsumerRequestWire::Decline {
+                session,
+                min_security,
+            } => Self::Decline {
+                session,
+                min_security,
+            },
             ConsumerRequestWire::QueryActive => Self::QueryActive,
-            ConsumerRequestWire::Claim { context } => Self::Claim { context },
+            ConsumerRequestWire::Claim {
+                context,
+                min_security,
+            } => Self::Claim {
+                context,
+                min_security,
+            },
             ConsumerRequestWire::Context { session, context } => Self::Context { session, context },
             ConsumerRequestWire::LiveTranscriptEdit { session, edit } => {
                 Self::LiveTranscriptEdit { session, edit }
@@ -221,6 +268,8 @@ pub enum ConsumerEvent {
     Offer {
         session: String,
         provider: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        security_level: Option<String>,
         features: Vec<String>,
     },
     Visualization {

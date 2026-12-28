@@ -1,7 +1,7 @@
 //! Local IPC server, peer authentication, coalescing bounded queues, watchdog expiry loop,
 //! graceful shutdown, and opt-in test control socket (RFC §3, §8, §9).
 
-use crate::core::{ConnId, Core, CoreAction, PeerIdentity};
+use crate::core::{BrokerPolicy, ConnId, Core, CoreAction, PeerIdentity};
 use dictation_protocol::{
     constants::{PROTOCOL_MAJOR, PROTOCOL_MINOR, disconnected_codes},
     consumer::ConsumerEvent,
@@ -468,10 +468,12 @@ mod unix_ipc {
             }
             let start_time = crate::focus::linux_process_start_time(pid);
             let app_instance = crate::focus::resolve_app_instance(pid);
+            let executable_path = crate::focus::resolve_executable_path(pid);
             Ok(PeerIdentity {
                 pid,
                 start_time,
                 app_instance,
+                executable_path,
             })
         }
 
@@ -515,10 +517,12 @@ mod unix_ipc {
             }
             let start_time = crate::focus::macos_process_start_time(pid);
             let app_instance = crate::focus::resolve_app_instance(pid);
+            let executable_path = crate::focus::resolve_executable_path(pid);
             Ok(PeerIdentity {
                 pid,
                 start_time,
                 app_instance,
+                executable_path,
             })
         }
 
@@ -932,6 +936,7 @@ mod windows_ipc {
                 pid,
                 start_time: windows_process_start_time(pid),
                 app_instance: crate::focus::resolve_app_instance(pid),
+                executable_path: crate::focus::resolve_executable_path(pid),
             };
             let peer = WinPipePeer(Arc::new(SharedPipe {
                 handle,
@@ -1181,6 +1186,18 @@ mod test_control {
         SetMaxConns {
             value: usize,
         },
+        SetSecurityLevels {
+            levels: Vec<String>,
+        },
+        SetProviderSecurity {
+            provider: String,
+            security: String,
+        },
+        SetAppSecurity {
+            pid: u32,
+            #[serde(default)]
+            min_security: Option<String>,
+        },
         TriggerStart,
         GracefulShutdown,
     }
@@ -1276,8 +1293,15 @@ mod test_control {
             ControlRequest::Focus { pid, app } => {
                 let instance =
                     core.resolve_focus_instance(pid, crate::focus::resolve_app_instance(pid));
+                let executable_path = crate::focus::resolve_executable_path(pid);
                 let window = app.unwrap_or_else(|| format!("test-focus-{pid}"));
-                core.observe_activation(instance, window, Instant::now());
+                core.observe_activation_with_pid(
+                    instance,
+                    window,
+                    Some(pid),
+                    executable_path,
+                    Instant::now(),
+                );
                 Ok(())
             }
             ControlRequest::ClearFocus => {
@@ -1288,11 +1312,18 @@ mod test_control {
                 let seq = SWITCH_SEQ.fetch_add(1, Ordering::Relaxed);
                 let instance =
                     core.resolve_focus_instance(pid, crate::focus::resolve_app_instance(pid));
+                let executable_path = crate::focus::resolve_executable_path(pid);
                 let window = format!(
                     "{}-win-{seq}",
                     app.unwrap_or_else(|| format!("test-internal-{pid}"))
                 );
-                core.observe_internal_switch(instance, window, Instant::now());
+                core.observe_internal_switch_with_pid(
+                    instance,
+                    window,
+                    Some(pid),
+                    executable_path,
+                    Instant::now(),
+                );
                 Ok(())
             }
             ControlRequest::Group { app, pids } => {
@@ -1337,6 +1368,15 @@ mod test_control {
                 core.policy_set_max_conns(value);
                 Ok(())
             }
+            ControlRequest::SetSecurityLevels { levels } => {
+                core.policy_set_security_levels(levels)
+            }
+            ControlRequest::SetProviderSecurity { provider, security } => {
+                core.policy_set_provider_security(provider, security)
+            }
+            ControlRequest::SetAppSecurity { pid, min_security } => {
+                core.policy_set_app_security(pid, min_security)
+            }
             ControlRequest::TriggerStart => {
                 core.trigger_start(Instant::now())
                     .map(|_| ())
@@ -1347,8 +1387,40 @@ mod test_control {
     }
 }
 
+/// Resolve and validate the Broker policy file from explicit `--policy <path>`,
+/// `DICTATION_BROKER_POLICY`, or `$DICTATION_API_HOME/policy.json` if present.
+pub fn load_policy(
+    home: &Path,
+    explicit_path: Option<&Path>,
+) -> Result<BrokerPolicy, Box<dyn std::error::Error>> {
+    if let Some(path) = explicit_path {
+        return BrokerPolicy::from_json_file(path);
+    }
+    if let Some(env_path) =
+        std::env::var_os("DICTATION_BROKER_POLICY").filter(|v| !v.is_empty())
+    {
+        return BrokerPolicy::from_json_file(Path::new(&env_path));
+    }
+    let default_path = home.join("policy.json");
+    if default_path.exists() {
+        return BrokerPolicy::from_json_file(&default_path);
+    }
+    Ok(BrokerPolicy::default())
+}
+
 /// Start the DDP 0.1 Broker daemon using `home` as `$DICTATION_API_HOME`.
 pub fn run(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let policy = load_policy(home, None)?;
+    run_with_policy(home, policy)
+}
+
+/// Start the DDP 0.1 Broker daemon with an explicit validated [`BrokerPolicy`].
+pub fn run_with_policy(
+    home: &Path,
+    policy: BrokerPolicy,
+) -> Result<(), Box<dyn std::error::Error>> {
+    policy.validate()?;
+
     fs::create_dir_all(home)?;
     #[cfg(unix)]
     {
@@ -1363,7 +1435,10 @@ pub fn run(home: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .open(home.join("broker.lock"))?;
     fs2::FileExt::try_lock_exclusive(&lock)?;
 
-    let state = Arc::new(Mutex::new(State::default()));
+    let state = Arc::new(Mutex::new(State {
+        core: Core::with_policy(policy),
+        ..State::default()
+    }));
     let expiry_wake = Arc::new(Condvar::new());
     let shutdown = Arc::new(ShutdownCoordinator::new());
     let ctx = ServerContext {

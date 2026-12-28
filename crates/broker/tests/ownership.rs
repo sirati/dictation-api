@@ -1,14 +1,17 @@
-use dictation_broker::core::{AppInstanceId, Core, CoreAction, PeerIdentity};
+use dictation_broker::core::{
+    AppInstanceId, AppSecurityRule, BrokerPolicy, Core, CoreAction, PeerIdentity,
+    ProviderSecurityRule,
+};
 use dictation_protocol::{
     constants::{
         CORE_FEATURES, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT, FEATURE_CONTEXT, FEATURE_END_INTENT,
         FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_VISUALIZATION,
         FOCUS_QUERY_WINDOW, HELLO_TIMEOUT, MAX_CONTEXT_ITEMS, MAX_CONTEXT_TOTAL_BYTES,
         OFFER_TIMEOUT, PROVIDER_TIMEOUT, STALL_TIMEOUT, START_TIMEOUT, end_reject_codes,
-        ended_codes, error_codes, status_codes, status_states,
+        ended_codes, error_codes, start_reasons, status_codes, status_states,
     },
     consumer::{ConsumerEvent, SessionSnapshot},
-    provider::ProviderEvent,
+    provider::{ProviderEvent, ProviderRole},
     types::{Role, SessionPhase},
     wire::{RawCommand, parse_raw_command},
 };
@@ -1750,4 +1753,1012 @@ fn processor_fallback_semantic_cancel_disconnects_and_offer_resolution() {
         } if conn == "p2" && code == ended_codes::PROVIDER_DISCONNECTED
     )));
     assert_eq!(core.next_deadline(), None);
+}
+
+fn connect_named_provider(
+    core: &mut Core,
+    conn: &str,
+    pid: u32,
+    name: &str,
+    role: Option<&str>,
+    exe_path: Option<&str>,
+    features: &[&str],
+    now: Instant,
+) -> Value {
+    let mut id = PeerIdentity::from_pid(pid);
+    id.executable_path = exe_path.map(str::to_string);
+    core.connect(conn.into(), Role::Provider, id, now);
+    let mut hello = json!({
+        "id": 1,
+        "op": "hello",
+        "major": 0,
+        "minor": 1,
+        "name": name,
+        "features": features,
+    });
+    if let Some(r) = role {
+        hello.as_object_mut().unwrap().insert("role".into(), json!(r));
+    }
+    core.handle_raw_command(conn, raw(hello), now);
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { conn: c, id: 1, ok }] if c == conn => ok.clone(),
+        other => panic!("provider {name} hello failed: {other:?}"),
+    }
+}
+
+fn connect_consumer_full(
+    core: &mut Core,
+    conn: &str,
+    pid: u32,
+    app_id: &str,
+    exe_path: Option<&str>,
+    features: &[&str],
+    min_security: Option<&str>,
+    now: Instant,
+) -> Value {
+    let mut id = PeerIdentity::from_pid(pid);
+    id.executable_path = exe_path.map(str::to_string);
+    core.connect(conn.into(), Role::Consumer, id, now);
+    let mut hello = json!({
+        "id": 1,
+        "op": "hello",
+        "major": 0,
+        "minor": 1,
+        "application": { "id": app_id, "name": format!("App {conn}") },
+        "features": features,
+    });
+    if let Some(ms) = min_security {
+        hello
+            .as_object_mut()
+            .unwrap()
+            .insert("min_security".into(), json!(ms));
+    }
+    core.handle_raw_command(conn, raw(hello), now);
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { conn: c, id: 1, ok }] if c == conn => ok.clone(),
+        other => panic!("consumer {conn} hello failed: {other:?}"),
+    }
+}
+
+#[test]
+fn security_levels_default_custom_ladder_and_policy_json_loading() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+
+    // 1. Pre-hello set_security -> not_authorized; unknown hello.min_security -> invalid_argument (stays open).
+    core.connect("c1".into(), Role::Consumer, PeerIdentity::from_pid(10), t0);
+    core.handle_raw_command(
+        "c1",
+        raw(json!({ "id": 1, "op": "set_security", "min_security": "offline" })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 1, error, .. }] if error.code == error_codes::NOT_AUTHORIZED
+    ));
+    core.handle_raw_command(
+        "c1",
+        raw(json!({
+            "id": 2,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "application": { "id": "org.test.sec", "name": "Sec" },
+            "min_security": "unknown_level"
+        })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 2, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+
+    // Valid Consumer & Provider hello ALWAYS announce default security_levels ["online", "offline"].
+    core.handle_raw_command(
+        "c1",
+        raw(json!({
+            "id": 3,
+            "op": "hello",
+            "major": 0,
+            "minor": 1,
+            "application": { "id": "org.test.sec", "name": "Sec" }
+        })),
+        t0,
+    );
+    match core.drain_actions().as_slice() {
+        [CoreAction::ReplyOk { id: 3, ok, .. }] => {
+            assert_eq!(ok["security_levels"], json!(["online", "offline"]));
+        }
+        other => panic!("unexpected c1 hello: {other:?}"),
+    }
+    let p_ok = connect_named_provider(&mut core, "p", 20, "Unclassified", None, None, &[], t0);
+    assert_eq!(p_ok["security_levels"], json!(["online", "offline"]));
+
+    // 2. Policy JSON loading & fail-closed validation.
+    let dir = tempfile::tempdir().unwrap();
+    let valid_path = dir.path().join("valid.json");
+    std::fs::write(
+        &valid_path,
+        serde_json::to_string(&json!({
+            "security_levels": ["online", "self_hosted", "offline", "enclave"],
+            "default_provider_security": "online",
+            "provider_security": [
+                {
+                    "name": "LocalWhisper",
+                    "role": "capture",
+                    "executable_name": "whisperd",
+                    "security": "offline"
+                },
+                {
+                    "executable_path": "/opt/enclave/asr",
+                    "security": "enclave"
+                },
+                {
+                    "name": "SelfHostedCap",
+                    "security": "self_hosted"
+                }
+            ],
+            "app_security": [
+                { "app_id": "org.test.vault", "min_security": "self_hosted" },
+                { "executable_name": "keepassxc", "min_security": "offline" },
+                { "executable_path": "/usr/bin/enclave-app", "min_security": "enclave" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let loaded = BrokerPolicy::from_json_file(&valid_path).unwrap();
+    assert_eq!(
+        loaded.security_levels,
+        vec!["online", "self_hosted", "offline", "enclave"]
+    );
+    assert_eq!(
+        loaded.classify_provider("LocalWhisper", ProviderRole::Capture, Some("/usr/bin/whisperd")),
+        "offline"
+    );
+    assert_eq!(
+        loaded.classify_provider("LocalWhisper", ProviderRole::Processor, Some("/usr/bin/whisperd")),
+        "online"
+    );
+    assert_eq!(
+        loaded.classify_provider("Anything", ProviderRole::Capture, Some("/opt/enclave/asr")),
+        "enclave"
+    );
+    assert_eq!(
+        loaded.app_min_security(Some("org.test.vault"), None, Some("/usr/bin/keepassxc")),
+        Some("offline".into())
+    );
+    assert_eq!(
+        loaded.app_min_security(None, None, Some("/usr/bin/enclave-app")),
+        Some("enclave".into())
+    );
+
+    // Invalid policies fail closed.
+    for (name, body) in [
+        ("empty_levels", json!({ "security_levels": [] })),
+        ("dup_levels", json!({ "security_levels": ["online", "online"] })),
+        ("bad_open_code", json!({ "security_levels": ["ONLINE"] })),
+        (
+            "bad_default",
+            json!({ "security_levels": ["online", "offline"], "default_provider_security": "enclave" }),
+        ),
+        (
+            "bad_provider_rule",
+            json!({
+                "security_levels": ["online", "offline"],
+                "provider_security": [{ "name": "X", "security": "unknown" }]
+            }),
+        ),
+        (
+            "bad_app_rule",
+            json!({
+                "security_levels": ["online", "offline"],
+                "app_security": [{ "app_id": "org.x", "min_security": "unknown" }]
+            }),
+        ),
+    ] {
+        let bad_path = dir.path().join(format!("{name}.json"));
+        std::fs::write(&bad_path, serde_json::to_string(&body).unwrap()).unwrap();
+        assert!(
+            BrokerPolicy::from_json_file(&bad_path).is_err(),
+            "expected invalid policy {name} to fail closed"
+        );
+    }
+
+    // 3. Live reclassification on policy_set_security_levels / policy_set_provider_security / policy_reset.
+    let mut core2 = Core::with_policy(loaded);
+    let c_ok = connect_consumer_full(&mut core2, "c", 100, "org.test.app", None, &[], None, t0);
+    assert_eq!(
+        c_ok["security_levels"],
+        json!(["online", "self_hosted", "offline", "enclave"])
+    );
+    connect_named_provider(&mut core2, "p_self", 200, "SelfHostedCap", None, None, &[], t0);
+    connect_named_provider(
+        &mut core2,
+        "p_enc",
+        201,
+        "EnclaveCap",
+        None,
+        Some("/opt/enclave/asr"),
+        &[],
+        t0,
+    );
+    core2.observe_activation(AppInstanceId::Pid(100), "w".into(), t0);
+
+    // Reclassify SelfHostedCap up to "enclave" while already connected -> satisfies "enclave"!
+    core2
+        .policy_set_provider_security("SelfHostedCap".into(), "enclave".into())
+        .unwrap();
+    core2.handle_raw_command(
+        "c",
+        raw(json!({ "id": 10, "op": "start", "min_security": "enclave" })),
+        t0,
+    );
+    let sid = match core2.drain_actions().as_slice() {
+        [
+            CoreAction::ProviderEvent {
+                conn,
+                event:
+                    ProviderEvent::StartSession {
+                        session,
+                        reason: Some(reason),
+                        ..
+                    },
+            },
+        ] if conn == "p_self" && reason == start_reasons::CONSUMER_START => session.clone(),
+        other => panic!("expected reclassified p_self selected, got {other:?}"),
+    };
+    core2.handle_raw_command(
+        "p_self",
+        raw(json!({ "id": 11, "op": "start_result", "session": sid, "accepted": true })),
+        t0,
+    );
+    let actions = core2.drain_actions();
+    let snap = actions
+        .iter()
+        .find_map(|a| match a {
+            CoreAction::ReplyOk { conn, id: 10, ok } if conn == "c" => {
+                Some(serde_json::from_value::<SessionSnapshot>(ok.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(snap.security_level.as_deref(), Some("enclave"));
+    core2.handle_raw_command("c", raw(json!({ "id": 12, "op": "cancel", "session": sid })), t0);
+    core2.drain_actions();
+
+    // policy_reset restores ["online", "offline"] and reclassifies connected providers back to "online".
+    core2.policy_reset();
+    core2.handle_raw_command(
+        "c",
+        raw(json!({ "id": 13, "op": "start", "min_security": "offline" })),
+        t0,
+    );
+    assert!(matches!(
+        core2.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 13, error, .. }] if error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+}
+
+#[test]
+fn proactive_begin_rejection_security_switch_and_focus_isolation() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    core.policy_set_provider_security("OnlineCap".into(), "online".into())
+        .unwrap();
+    core.policy_set_provider_security("OfflineCap".into(), "offline".into())
+        .unwrap();
+    core.policy.app_security.push(AppSecurityRule {
+        app_id: None,
+        executable_name: Some("keepassxc".into()),
+        executable_path: None,
+        pid: None,
+        min_security: "offline".into(),
+    });
+
+    connect_named_provider(&mut core, "p_on", 10, "OnlineCap", None, None, &all_features(), t0);
+    connect_consumer_full(
+        &mut core,
+        "ca",
+        100,
+        "org.test.a",
+        None,
+        &all_features(),
+        Some("offline"),
+        t0,
+    );
+    connect_consumer_full(
+        &mut core,
+        "cb",
+        101,
+        "org.test.b",
+        None,
+        &all_features(),
+        None,
+        t0,
+    );
+
+    // 1. Fail closed when no offline Provider is connected.
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    core.handle_raw_command("p_on", raw(json!({ "id": 2, "op": "begin" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { conn, id: 2, error }]
+            if conn == "p_on" && error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+
+    // 2. Connect OfflineCap -> proactive begin rejection + automatic security_switch.
+    connect_named_provider(
+        &mut core,
+        "p_off",
+        11,
+        "OfflineCap",
+        None,
+        None,
+        &all_features(),
+        t0,
+    );
+    core.handle_raw_command("p_on", raw(json!({ "id": 3, "op": "begin" })), t0);
+    let actions = core.drain_actions();
+    assert!(matches!(
+        &actions[0],
+        CoreAction::ReplyError { conn, id: 3, error }
+            if conn == "p_on" && error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+    let switched_sid = match &actions[1] {
+        CoreAction::ProviderEvent {
+            conn,
+            event:
+                ProviderEvent::StartSession {
+                    session,
+                    captured: false,
+                    target: None,
+                    context: None,
+                    features,
+                    reason: Some(reason),
+                },
+        } if conn == "p_off" && features.is_empty() && reason == start_reasons::SECURITY_SWITCH => {
+            session.clone()
+        }
+        other => panic!("expected security_switch start_session, got {other:?}"),
+    };
+
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 4, "op": "start_result", "session": switched_sid, "accepted": true })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Offer {
+                session,
+                provider,
+                security_level: Some(lvl),
+                ..
+            }
+        } if conn == "ca" && session == &switched_sid && provider == "OfflineCap" && lvl == "offline"
+    )));
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 5, "op": "cancel", "session": switched_sid })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 3. Focus isolation: unfocused ca ("offline") does NOT block focused cb (None).
+    core.observe_activation(AppInstanceId::Pid(101), "win-b".into(), t0);
+    core.handle_raw_command("p_on", raw(json!({ "id": 6, "op": "begin" })), t0);
+    let actions = core.drain_actions();
+    let sid_b = match &actions[0] {
+        CoreAction::ReplyOk { conn, id: 6, ok } if conn == "p_on" => {
+            ok["session"].as_str().unwrap().to_string()
+        }
+        other => panic!("expected online begin ok for cb, got {other:?}"),
+    };
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Offer {
+                security_level: Some(lvl),
+                ..
+            }
+        } if conn == "cb" && lvl == "online"
+    )));
+    core.handle_raw_command(
+        "p_on",
+        raw(json!({ "id": 7, "op": "cancel", "session": sid_b })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 4. Non-DDP focused app matched by executable_name -> proactive rejection + switch -> uncaptured TargetUpdated.
+    core.observe_activation_with_pid(
+        AppInstanceId::Pid(999),
+        "keepass-win".into(),
+        Some(999),
+        Some("/usr/bin/keepassxc".into()),
+        t0,
+    );
+    core.handle_raw_command("p_on", raw(json!({ "id": 8, "op": "begin" })), t0);
+    let actions = core.drain_actions();
+    assert!(matches!(
+        &actions[0],
+        CoreAction::ReplyError { id: 8, error, .. } if error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+    let sid_nd = match &actions[1] {
+        CoreAction::ProviderEvent {
+            conn,
+            event:
+                ProviderEvent::StartSession {
+                    session,
+                    reason: Some(reason),
+                    ..
+                },
+        } if conn == "p_off" && reason == start_reasons::SECURITY_SWITCH => session.clone(),
+        other => panic!("expected switch for keepassxc, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 9, "op": "start_result", "session": sid_nd, "accepted": true })),
+        t0,
+    );
+    assert!(core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::TargetUpdated {
+                session,
+                captured: false,
+                features,
+                ..
+            }
+        } if conn == "p_off" && session == &sid_nd && features.is_empty()
+    )));
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 10, "op": "cancel", "session": sid_nd })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 5. trigger_start respects focused_app_min_security() and emits reason: "broker_trigger".
+    let trig_sid = core.trigger_start(t0).unwrap();
+    assert!(core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::StartSession {
+                session,
+                captured: false,
+                reason: Some(reason),
+                ..
+            }
+        } if conn == "p_off" && session == &trig_sid && reason == start_reasons::BROKER_TRIGGER
+    )));
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 11, "op": "start_result", "session": trig_sid, "accepted": false })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 6. Focus shifting to higher-security app while uncaptured Starting -> start_result aborts & switches!
+    core.policy_set_security_levels(vec!["online".into(), "offline".into(), "enclave".into()])
+        .unwrap();
+    core.policy_set_provider_security("OfflineCap".into(), "offline".into())
+        .unwrap();
+    core.policy_set_provider_security("EnclaveCap".into(), "enclave".into())
+        .unwrap();
+    connect_named_provider(&mut core, "p_enc", 12, "EnclaveCap", None, None, &[], t0);
+
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    let sid_race = core.trigger_start(t0).unwrap();
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::StartSession { session, .. } }
+            if conn == "p_off" && session == &sid_race
+    )));
+    // Raise ca's standing security to "enclave" BEFORE p_off confirms start_result.
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 20, "op": "set_security", "min_security": "enclave" })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 21, "op": "start_result", "session": sid_race, "accepted": true })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { session, code, .. }
+        } if conn == "p_off" && session == &sid_race && code == ended_codes::INSUFFICIENT_SECURITY
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::StartSession { reason: Some(r), .. }
+        } if conn == "p_enc" && r == start_reasons::SECURITY_SWITCH
+    )));
+}
+
+#[test]
+fn reactive_decline_min_security_across_phases_and_focus_loss() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    core.policy_set_provider_security("OnlineCap".into(), "online".into())
+        .unwrap();
+    core.policy_set_provider_security("OfflineCap".into(), "offline".into())
+        .unwrap();
+    core.policy_set_provider_security("OnlineProc".into(), "online".into())
+        .unwrap();
+
+    connect_named_provider(&mut core, "p_on", 10, "OnlineCap", None, None, &[], t0);
+    connect_named_provider(&mut core, "p_off", 11, "OfflineCap", None, None, &[], t0);
+    connect_consumer_full(&mut core, "ca1", 100, "org.test.a", None, &[], None, t0);
+    connect_consumer_full(&mut core, "ca2", 100, "org.test.a", None, &[], None, t0);
+    connect_consumer_full(&mut core, "cb", 200, "org.test.b", None, &[], None, t0);
+
+    // 1. Capturing with sibling pending offers: decline(min_security: "offline") ->
+    //    EmptyOk, sibling gets offer_expired, OnlineCap gets ended(insufficient_security) (NEVER target_updated!),
+    //    OfflineCap gets security_switch!
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    core.handle_raw_command("p_on", raw(json!({ "id": 2, "op": "begin" })), t0);
+    let sid1 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+
+    // Already satisfied ("online") and unknown level fail invalid_argument leaving offer alive.
+    for bad in ["online", "nonexistent"] {
+        core.handle_raw_command(
+            "ca1",
+            raw(json!({ "id": 10, "op": "decline", "session": sid1, "min_security": bad })),
+            t0,
+        );
+        assert!(matches!(
+            core.drain_actions().as_slice(),
+            [CoreAction::ReplyError { id: 10, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+        ));
+    }
+
+    core.handle_raw_command(
+        "ca1",
+        raw(json!({ "id": 11, "op": "decline", "session": sid1, "min_security": "offline" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(matches!(
+        &actions[0],
+        CoreAction::ReplyOk { conn, id: 11, .. } if conn == "ca1"
+    ));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent {
+            conn,
+            event: ConsumerEvent::Ended { session, code, .. }
+        } if conn == "ca2" && session == &sid1 && code == ended_codes::OFFER_EXPIRED
+    )));
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { event: ProviderEvent::TargetUpdated { .. }, .. }
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { session, code, .. }
+        } if conn == "p_on" && session == &sid1 && code == ended_codes::INSUFFICIENT_SECURITY
+    )));
+    let sid2 = actions
+        .iter()
+        .find_map(|a| match a {
+            CoreAction::ProviderEvent {
+                conn,
+                event:
+                    ProviderEvent::StartSession {
+                        session,
+                        captured: false,
+                        reason: Some(r),
+                        ..
+                    },
+            } if conn == "p_off" && r == start_reasons::SECURITY_SWITCH => Some(session.clone()),
+            _ => None,
+        })
+        .expect("security_switch on p_off");
+    assert_ne!(sid1, sid2);
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 12, "op": "start_result", "session": sid2, "accepted": false })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 2. Focus moved to cb before ca1 declines -> aborts fail-closed WITHOUT launching security_switch!
+    core.handle_raw_command("p_on", raw(json!({ "id": 20, "op": "begin" })), t0);
+    let sid3 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.observe_activation(AppInstanceId::Pid(200), "win-b".into(), t0);
+    core.handle_raw_command(
+        "ca1",
+        raw(json!({ "id": 21, "op": "decline", "session": sid3, "min_security": "offline" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { session, code, .. }
+        } if conn == "p_on" && session == &sid3 && code == ended_codes::INSUFFICIENT_SECURITY
+    )));
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { event: ProviderEvent::StartSession { .. }, .. }
+    )));
+
+    // 3. Delivering phase (buffered complete) -> finished(applied: false, transcript: None) + switch while focused.
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    core.handle_raw_command("p_on", raw(json!({ "id": 30, "op": "begin" })), t0);
+    let sid4 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "p_on",
+        raw(json!({ "id": 31, "op": "complete", "session": sid4, "transcript": { "text": "buffered" } })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "ca1",
+        raw(json!({ "id": 32, "op": "decline", "session": sid4, "min_security": "offline" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Finished {
+                session,
+                applied: false,
+                transcript: None,
+                ..
+            }
+        } if conn == "p_on" && session == &sid4
+    )));
+    let sid5 = actions
+        .iter()
+        .find_map(|a| match a {
+            CoreAction::ProviderEvent {
+                conn,
+                event:
+                    ProviderEvent::StartSession {
+                        session,
+                        reason: Some(r),
+                        ..
+                    },
+            } if conn == "p_off" && r == start_reasons::SECURITY_SWITCH => Some(session.clone()),
+            _ => None,
+        })
+        .expect("switch after Delivering decline");
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 33, "op": "start_result", "session": sid5, "accepted": false })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 4. Processing phase (in post-processing while offer pending) -> BOTH capture_provider & active processor get ended(insufficient_security).
+    connect_named_provider(
+        &mut core,
+        "proc_on",
+        12,
+        "OnlineProc",
+        Some("processor"),
+        None,
+        &[],
+        t0,
+    );
+    core.handle_raw_command("p_on", raw(json!({ "id": 40, "op": "begin" })), t0);
+    let sid6 = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "p_on",
+        raw(json!({ "id": 41, "op": "complete", "session": sid6, "transcript": { "text": "in proc" } })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "ca1",
+        raw(json!({ "id": 42, "op": "decline", "session": sid6, "min_security": "offline" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { session, code, .. }
+        } if conn == "p_on" && session == &sid6 && code == ended_codes::INSUFFICIENT_SECURITY
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent {
+            conn,
+            event: ProviderEvent::Ended { session, code, .. }
+        } if conn == "proc_on" && session == &sid6 && code == ended_codes::INSUFFICIENT_SECURITY
+    )));
+}
+
+#[test]
+fn start_query_active_claim_and_processor_security_gating() {
+    let t0 = Instant::now();
+    let mut core = Core::new();
+    core.policy_set_provider_security("OnlineCap".into(), "online".into())
+        .unwrap();
+    core.policy_set_provider_security("OfflineCap".into(), "offline".into())
+        .unwrap();
+    core.policy_set_provider_security("OnlineProc".into(), "online".into())
+        .unwrap();
+    core.policy_set_provider_security("OfflineProc".into(), "offline".into())
+        .unwrap();
+    core.policy_set_provider_security("OnlineProc2".into(), "online".into())
+        .unwrap();
+
+    connect_consumer_full(&mut core, "ca", 100, "org.test.a", None, &all_features(), None, t0);
+    connect_consumer_full(&mut core, "cb", 200, "org.test.b", None, &all_features(), None, t0);
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+
+    // 1. start gating: 0 capture providers -> provider_unavailable; only online -> insufficient_security.
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 2, "op": "start", "min_security": "offline" })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 2, error, .. }] if error.code == error_codes::PROVIDER_UNAVAILABLE
+    ));
+
+    connect_named_provider(&mut core, "p_on", 10, "OnlineCap", None, None, &all_features(), t0);
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 3, "op": "start", "min_security": "offline" })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 3, error, .. }] if error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+
+    connect_named_provider(&mut core, "p_off", 11, "OfflineCap", None, None, &all_features(), t0);
+    // OnlineCap is connected FIRST, OfflineCap SECOND -> start(min_security: "offline") selects OfflineCap!
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 4, "op": "start", "min_security": "offline" })),
+        t0,
+    );
+    let sid_off = match core.drain_actions().as_slice() {
+        [
+            CoreAction::ProviderEvent {
+                conn,
+                event:
+                    ProviderEvent::StartSession {
+                        session,
+                        reason: Some(r),
+                        ..
+                    },
+            },
+        ] if conn == "p_off" && r == start_reasons::CONSUMER_START => session.clone(),
+        other => panic!("expected OfflineCap selected, got {other:?}"),
+    };
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 5, "op": "start_result", "session": sid_off, "accepted": true })),
+        t0,
+    );
+    core.drain_actions();
+
+    // 2. query_active & claim gating.
+    core.handle_raw_command(
+        "cb",
+        raw(json!({ "id": 6, "op": "set_security", "min_security": "offline" })),
+        t0,
+    );
+    core.drain_actions();
+    core.observe_activation(AppInstanceId::Pid(200), "win-b".into(), t0);
+    core.handle_raw_command("cb", raw(json!({ "id": 7, "op": "query_active" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyOk { id: 7, ok, .. }] if ok == &json!({ "active": true })
+    ));
+    // Unknown min_security on claim does NOT spend probe budget.
+    core.handle_raw_command(
+        "cb",
+        raw(json!({ "id": 8, "op": "claim", "min_security": "bogus" })),
+        t0,
+    );
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 8, error, .. }] if error.code == error_codes::INVALID_ARGUMENT
+    ));
+    // Valid claim on offline session succeeds.
+    core.handle_raw_command(
+        "cb",
+        raw(json!({ "id": 9, "op": "claim", "min_security": "offline" })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    let claim_snap = actions
+        .iter()
+        .find_map(|a| match a {
+            CoreAction::ReplyOk { conn, id: 9, ok } if conn == "cb" => {
+                Some(serde_json::from_value::<SessionSnapshot>(ok.clone()).unwrap())
+            }
+            _ => None,
+        })
+        .expect("claim snapshot");
+    assert_eq!(claim_snap.security_level.as_deref(), Some("offline"));
+    core.handle_raw_command("cb", raw(json!({ "id": 10, "op": "cancel", "session": sid_off })), t0);
+    core.drain_actions();
+
+    // External online session: cb(offline) sees query_active=false and claim -> insufficient_security + spends probe!
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    let (sid_on, _) = start_captured(&mut core, "ca", 100, "p_on", 11, t0);
+    core.observe_activation(AppInstanceId::Pid(200), "win-b".into(), t0);
+    core.handle_raw_command("cb", raw(json!({ "id": 12, "op": "query_active" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyOk { id: 12, ok, .. }] if ok == &json!({ "active": false })
+    ));
+    core.handle_raw_command("cb", raw(json!({ "id": 13, "op": "claim" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 13, error, .. }] if error.code == error_codes::INSUFFICIENT_SECURITY
+    ));
+    // Probe budget is spent -> second claim returns claim_unavailable!
+    core.handle_raw_command("cb", raw(json!({ "id": 14, "op": "claim" })), t0);
+    assert!(matches!(
+        core.drain_actions().as_slice(),
+        [CoreAction::ReplyError { id: 14, error, .. }] if error.code == error_codes::CLAIM_UNAVAILABLE
+    ));
+    core.handle_raw_command("ca", raw(json!({ "id": 15, "op": "cancel", "session": sid_on })), t0);
+    // active_cleared MUST NOT fire on cb because query_active returned false!
+    assert!(!core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::ActiveCleared } if conn == "cb"
+    )));
+
+    // 3. Processor stage gating + mid-session & mid-pipeline set_security (never lowered).
+    connect_named_provider(&mut core, "proc_on", 20, "OnlineProc", Some("processor"), None, &[], t0);
+    connect_named_provider(&mut core, "proc_off", 21, "OfflineProc", Some("processor"), None, &[], t0);
+    connect_named_provider(&mut core, "proc_on2", 22, "OnlineProc2", Some("processor"), None, &[], t0);
+
+    // 3a. Mid-session set_security("offline") then set_security(null) MUST keep session.min_security == "offline"
+    //     and skip BOTH OnlineProc and OnlineProc2!
+    core.observe_activation(AppInstanceId::Pid(100), "win-a".into(), t0);
+    core.handle_raw_command("p_off", raw(json!({ "id": 30, "op": "begin" })), t0);
+    let sid_mid = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command("ca", raw(json!({ "id": 31, "op": "accept", "session": sid_mid })), t0);
+    core.drain_actions();
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 32, "op": "set_security", "min_security": "offline" })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 33, "op": "set_security", "min_security": null })),
+        t0,
+    );
+    core.drain_actions();
+
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 34, "op": "complete", "session": sid_mid, "transcript": { "text": "secret" } })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::ProcessSession { transcript, .. } }
+            if conn == "proc_off" && transcript.text == "secret"
+    )));
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::ProcessSession { .. } }
+            if conn == "proc_on" || conn == "proc_on2"
+    )));
+    core.handle_raw_command(
+        "proc_off",
+        raw(json!({ "id": 35, "op": "complete", "session": sid_mid, "transcript": { "text": "clean secret" } })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Transcript { transcript, .. } }
+            if conn == "ca" && transcript.text == "clean secret"
+    )));
+    core.handle_raw_command("ca", raw(json!({ "id": 36, "op": "ack", "session": sid_mid, "applied": true })), t0);
+    core.drain_actions();
+
+    // 3b. Mid-pipeline set_security("offline") while proc_off is active skips already-queued proc_on2 in advance_pipeline!
+    core.handle_raw_command("p_off", raw(json!({ "id": 40, "op": "begin" })), t0);
+    let sid_pipe = match &core.drain_actions()[0] {
+        CoreAction::ReplyOk { ok, .. } => ok["session"].as_str().unwrap().to_string(),
+        other => panic!("expected begin ok, got {other:?}"),
+    };
+    core.handle_raw_command("ca", raw(json!({ "id": 41, "op": "accept", "session": sid_pipe })), t0);
+    core.drain_actions();
+    // Complete with min_security: None -> queues [proc_on, proc_off, proc_on2] and starts proc_on.
+    core.handle_raw_command(
+        "p_off",
+        raw(json!({ "id": 42, "op": "complete", "session": sid_pipe, "transcript": { "text": "p0" } })),
+        t0,
+    );
+    assert!(core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::ProcessSession { .. } } if conn == "proc_on"
+    )));
+    // Raise security mid-pipeline while proc_on is running -> proc_off runs next, proc_on2 MUST be skipped!
+    core.handle_raw_command(
+        "ca",
+        raw(json!({ "id": 43, "op": "set_security", "min_security": "offline" })),
+        t0,
+    );
+    core.drain_actions();
+    core.handle_raw_command(
+        "proc_on",
+        raw(json!({ "id": 44, "op": "complete", "session": sid_pipe, "transcript": { "text": "p1" } })),
+        t0,
+    );
+    assert!(core.drain_actions().iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::ProcessSession { .. } } if conn == "proc_off"
+    )));
+    core.handle_raw_command(
+        "proc_off",
+        raw(json!({ "id": 45, "op": "complete", "session": sid_pipe, "transcript": { "text": "p2" } })),
+        t0,
+    );
+    let actions = core.drain_actions();
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ProviderEvent { conn, event: ProviderEvent::ProcessSession { .. } } if conn == "proc_on2"
+    )));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        CoreAction::ConsumerEvent { conn, event: ConsumerEvent::Transcript { transcript, .. } }
+            if conn == "ca" && transcript.text == "p2"
+    )));
+
+    // Keep ProviderSecurityRule used in test imports.
+    let _rule = ProviderSecurityRule {
+        name: Some("OnlineCap".into()),
+        role: Some(ProviderRole::Capture),
+        executable_name: None,
+        executable_path: None,
+        security: "online".into(),
+    };
 }

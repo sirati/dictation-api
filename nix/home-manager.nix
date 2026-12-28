@@ -6,6 +6,16 @@
 }:
 let
   cfg = config.services.dictation-api;
+  policyFile =
+    if cfg.policy != null then
+      pkgs.writeText "dictation-broker-policy.json" (builtins.toJSON cfg.policy)
+    else
+      null;
+  serviceEnvironment =
+    lib.optionalAttrs (policyFile != null) {
+      DICTATION_BROKER_POLICY = "${policyFile}";
+    }
+    // cfg.environment;
 in
 {
   options.services.dictation-api = {
@@ -19,6 +29,15 @@ in
       type = lib.types.attrsOf lib.types.str;
       default = { };
       description = "Additional broker environment variables.";
+    };
+    policy = lib.mkOption {
+      type = lib.types.nullOr (lib.types.attrsOf lib.types.anything);
+      default = null;
+      description = ''
+        Optional broker security policy serialized to JSON and passed via
+        `DICTATION_BROKER_POLICY`. Supports `security_levels`,
+        `default_provider_security`, `provider_security`, and `app_security`.
+      '';
     };
   };
   config = lib.mkIf cfg.enable (
@@ -47,7 +66,7 @@ in
             UMask = "0077";
             Environment = lib.mapAttrsToList (
               name: value: builtins.toJSON (lib.replaceStrings [ "%" ] [ "%%" ] "${name}=${value}")
-            ) cfg.environment;
+            ) serviceEnvironment;
           };
         };
       })
@@ -62,7 +81,7 @@ in
             RunAtLoad = true;
             KeepAlive.SuccessfulExit = false;
             ProcessType = "Interactive";
-            EnvironmentVariables = cfg.environment;
+            EnvironmentVariables = serviceEnvironment;
             Umask = 63;
           };
         };

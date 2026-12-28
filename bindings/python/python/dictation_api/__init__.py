@@ -15,6 +15,7 @@ CORE_FEATURES = (
     "context",
 )
 PROCESSING_FEATURES = ("live_transcript", "live_transcript_edit", "context")
+DEFAULT_SECURITY_LEVELS = ("online", "offline")
 
 _API_ERROR_PREFIX = "DDP_API_ERROR:"
 _DISCONNECTED_PREFIX = "DDP_DISCONNECTED:"
@@ -153,10 +154,19 @@ class Connection:
 class Consumer(Connection):
     """High-level DDP 0.1 Consumer client (performs `hello` on initialization)."""
 
-    def __init__(self, application, endpoint=None, *, features=None, socket_path=None):
+    def __init__(
+        self,
+        application,
+        endpoint=None,
+        *,
+        features=None,
+        min_security=None,
+        socket_path=None,
+    ):
         super().__init__("consumer", endpoint=endpoint, socket_path=socket_path)
         self.protocol_minor = 0
         self.features = ()
+        self.security_levels = DEFAULT_SECURITY_LEVELS
         try:
             req = {
                 "op": "hello",
@@ -166,6 +176,8 @@ class Consumer(Connection):
             }
             if features:
                 req["features"] = list(features)
+            if min_security is not None:
+                req["min_security"] = min_security
             reply = self.request_raw(req)
             if reply.get("major") != PROTOCOL_MAJOR:
                 raise DictationError(
@@ -174,21 +186,43 @@ class Consumer(Connection):
                 )
             self.protocol_minor = int(reply["minor"])
             self.features = tuple(reply["features"])
+            self.security_levels = tuple(
+                reply.get("security_levels") or DEFAULT_SECURITY_LEVELS
+            )
         except Exception:
             self.close()
             raise
 
     @classmethod
-    def connect(cls, application, endpoint=None, *, features=None, socket_path=None):
-        return cls(application, endpoint=endpoint, features=features, socket_path=socket_path)
+    def connect(
+        cls,
+        application,
+        endpoint=None,
+        *,
+        features=None,
+        min_security=None,
+        socket_path=None,
+    ):
+        return cls(
+            application,
+            endpoint=endpoint,
+            features=features,
+            min_security=min_security,
+            socket_path=socket_path,
+        )
 
     def has_feature(self, feature):
         return feature in self.features
 
-    def start(self, context=None):
+    def set_security(self, min_security):
+        self.request_raw({"op": "set_security", "min_security": min_security})
+
+    def start(self, context=None, *, min_security=None):
         payload = {"op": "start"}
         if context is not None:
             payload["context"] = context
+        if min_security is not None:
+            payload["min_security"] = min_security
         return self.request_raw(payload)
 
     def accept(self, session, context=None):
@@ -197,16 +231,21 @@ class Consumer(Connection):
             payload["context"] = context
         return self.request_raw(payload)
 
-    def decline(self, session):
-        self.request_raw({"op": "decline", "session": session})
+    def decline(self, session, *, min_security=None):
+        payload = {"op": "decline", "session": session}
+        if min_security is not None:
+            payload["min_security"] = min_security
+        self.request_raw(payload)
 
     def query_active(self):
         return bool(self.request_raw({"op": "query_active"})["active"])
 
-    def claim(self, context=None):
+    def claim(self, context=None, *, min_security=None):
         payload = {"op": "claim"}
         if context is not None:
             payload["context"] = context
+        if min_security is not None:
+            payload["min_security"] = min_security
         return self.request_raw(payload)
 
     def context(self, session, context):
@@ -296,6 +335,7 @@ class Provider(Connection):
         self._provider_role = "capture" if role is None else role
         self.protocol_minor = 0
         self.features = ()
+        self.security_levels = DEFAULT_SECURITY_LEVELS
         try:
             req = {
                 "op": "hello",
@@ -315,6 +355,9 @@ class Provider(Connection):
                 )
             self.protocol_minor = int(reply["minor"])
             self.features = tuple(reply["features"])
+            self.security_levels = tuple(
+                reply.get("security_levels") or DEFAULT_SECURITY_LEVELS
+            )
         except Exception:
             self.close()
             raise
@@ -511,6 +554,7 @@ __all__ = [
     "PROTOCOL_MINOR",
     "CORE_FEATURES",
     "PROCESSING_FEATURES",
+    "DEFAULT_SECURITY_LEVELS",
     "DictationError",
     "DictationBrokerError",
     "DictationDisconnectedError",

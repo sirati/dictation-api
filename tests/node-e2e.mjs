@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import {
   CORE_FEATURES,
   Consumer,
+  DEFAULT_SECURITY_LEVELS,
   DictationApiError,
   PROCESSING_FEATURES,
   PROTOCOL_MINOR,
@@ -207,6 +208,8 @@ try {
     { socketPath: ep.consumer },
   );
   assert.equal(direct.protocolMinor, PROTOCOL_MINOR);
+  assert.deepEqual(direct.securityLevels, [...DEFAULT_SECURITY_LEVELS]);
+  assert.deepEqual(direct.securityLevels, ['online', 'offline']);
   direct.close();
 
   const b = await Consumer.connect(
@@ -215,6 +218,7 @@ try {
   );
   connections.push(b);
   assert.equal(b.protocolMinor, PROTOCOL_MINOR);
+  assert.deepEqual(b.securityLevels, ['online', 'offline']);
   for (const feat of CORE_FEATURES) {
     assert.equal(b.hasFeature(feat), true, `consumer missing feature ${feat}`);
   }
@@ -226,6 +230,7 @@ try {
   connections.push(p);
   assert.equal(p.role, 'capture');
   assert.equal(p.protocolMinor, PROTOCOL_MINOR);
+  assert.deepEqual(p.securityLevels, ['online', 'offline']);
   for (const feat of CORE_FEATURES) {
     assert.equal(p.hasFeature(feat), true, `provider missing feature ${feat}`);
   }
@@ -250,6 +255,7 @@ try {
     assert.equal(offer1?.event, 'offer');
     assert.equal(offer1.session, session1);
     assert.equal(offer1.provider, 'Node dictation provider');
+    assert.equal(offer1.security_level, 'online');
 
     const initialContext = {
       field_kind: 'comment',
@@ -277,6 +283,7 @@ try {
     };
     const snap1 = await b.accept(session1, initialContext);
     assert.equal(snap1.session, session1);
+    assert.equal(snap1.security_level, 'online');
     assert.equal(snap1.status.phase, 'capturing');
     assert.equal(snap1.status.stalled, false);
 
@@ -452,6 +459,7 @@ try {
       location: 'Composer',
     });
     assert.equal(claimed.session, session2);
+    assert.equal(claimed.security_level, 'online');
     assert.deepEqual(claimed.latest_transcript, {
       revision: 1,
       stable: 'carried ',
@@ -483,6 +491,7 @@ try {
     connections.push(processor);
     assert.equal(processor.role, 'processor');
     assert.equal(processor.protocolMinor, PROTOCOL_MINOR);
+    assert.deepEqual(processor.securityLevels, ['online', 'offline']);
     for (const feat of PROCESSING_FEATURES) {
       assert.equal(processor.hasFeature(feat), true, `processor missing feature ${feat}`);
     }
@@ -622,6 +631,164 @@ try {
     assert.equal(fin4.session, snap4.session);
     assert.equal(fin4.applied, true);
     assert.equal(await processor.nextEvent(50), null);
+
+    // Flow 4: Broker-managed Provider security levels, proactive begin rejection +
+    // automatic security_switch, and reactive decline(minSecurity) + security_switch.
+    processor.close();
+    await sendControl(controlSock, {
+      op: 'set_provider_security',
+      provider: 'Node dictation provider',
+      security: 'online',
+    });
+    await sendControl(controlSock, {
+      op: 'set_provider_security',
+      provider: 'Node offline provider',
+      security: 'offline',
+    });
+
+    const pOffline = await Provider.connect('Node offline provider', {
+      endpoint,
+      features: [...CORE_FEATURES],
+    });
+    connections.push(pOffline);
+    assert.deepEqual(pOffline.securityLevels, ['online', 'offline']);
+
+    await sendControl(controlSock, { op: 'focus', pid: process.pid, app: null });
+
+    // 4a. Proactive begin rejection (insufficient_security) + automatic security_switch
+    // on offline provider after consumer.setSecurity('offline').
+    await b.setSecurity('offline');
+    await assert.rejects(
+      () => p.begin(),
+      (err) => {
+        assert.equal(isDictationApiError(err), true);
+        assert.equal(err.code, 'insufficient_security');
+        return true;
+      },
+    );
+
+    const switchStart1 = await pOffline.nextEvent(3000);
+    assert.equal(switchStart1?.event, 'start_session');
+    assert.equal(switchStart1.captured, false);
+    assert.equal(switchStart1.reason, 'security_switch');
+    assert.deepEqual(switchStart1.features, []);
+    await pOffline.startResult(switchStart1.session, true);
+
+    const offerSec1 = await b.nextEvent(3000);
+    assert.equal(offerSec1?.event, 'offer');
+    assert.equal(offerSec1.session, switchStart1.session);
+    assert.equal(offerSec1.provider, 'Node offline provider');
+    assert.equal(offerSec1.security_level, 'offline');
+
+    const snapSec1 = await b.accept(switchStart1.session);
+    assert.equal(snapSec1.session, switchStart1.session);
+    assert.equal(snapSec1.provider, 'Node offline provider');
+    assert.equal(snapSec1.security_level, 'offline');
+
+    const targetSec1 = await pOffline.nextEvent(3000);
+    assert.equal(targetSec1?.event, 'target_updated');
+    assert.equal(targetSec1.captured, true);
+
+    await pOffline.complete(switchStart1.session, {
+      text: 'offline proactive dictation',
+      submit: false,
+    });
+    const txSec1 = await b.nextEvent(3000);
+    assert.equal(txSec1?.event, 'transcript');
+    assert.deepEqual(txSec1.transcript, {
+      text: 'offline proactive dictation',
+      submit: false,
+    });
+    await b.ack(switchStart1.session, true);
+    const finSec1 = await pOffline.nextEvent(3000);
+    assert.equal(finSec1?.event, 'finished');
+    assert.equal(finSec1.session, switchStart1.session);
+    assert.equal(finSec1.applied, true);
+
+    // Clear standing min_security so online begin succeeds again.
+    await b.setSecurity(null);
+
+    // 4b. Reactive decline(session, { minSecurity: 'offline' }) aborts online provider
+    // with ended(code: 'insufficient_security') and switches to offline provider.
+    const sessionOnline = await p.begin();
+    const offerOnline = await b.nextEvent(3000);
+    assert.equal(offerOnline?.event, 'offer');
+    assert.equal(offerOnline.session, sessionOnline);
+    assert.equal(offerOnline.provider, 'Node dictation provider');
+    assert.equal(offerOnline.security_level, 'online');
+
+    await b.decline(sessionOnline, { minSecurity: 'offline' });
+
+    const onlineEnded = await p.nextEvent(3000);
+    assert.equal(onlineEnded?.event, 'ended');
+    assert.equal(onlineEnded.session, sessionOnline);
+    assert.equal(onlineEnded.code, 'insufficient_security');
+
+    const switchStart2 = await pOffline.nextEvent(3000);
+    assert.equal(switchStart2?.event, 'start_session');
+    assert.equal(switchStart2.captured, false);
+    assert.equal(switchStart2.reason, 'security_switch');
+    assert.deepEqual(switchStart2.features, []);
+    assert.notEqual(switchStart2.session, sessionOnline);
+    await pOffline.startResult(switchStart2.session, true);
+
+    const offerSec2 = await b.nextEvent(3000);
+    assert.equal(offerSec2?.event, 'offer');
+    assert.equal(offerSec2.session, switchStart2.session);
+    assert.equal(offerSec2.provider, 'Node offline provider');
+    assert.equal(offerSec2.security_level, 'offline');
+
+    const snapSec2 = await b.accept(switchStart2.session);
+    assert.equal(snapSec2.session, switchStart2.session);
+    assert.equal(snapSec2.provider, 'Node offline provider');
+    assert.equal(snapSec2.security_level, 'offline');
+
+    const targetSec2 = await pOffline.nextEvent(3000);
+    assert.equal(targetSec2?.event, 'target_updated');
+    assert.equal(targetSec2.captured, true);
+
+    await pOffline.complete(switchStart2.session, {
+      text: 'offline reactive dictation',
+      submit: false,
+    });
+    const txSec2 = await b.nextEvent(3000);
+    assert.equal(txSec2?.event, 'transcript');
+    assert.deepEqual(txSec2.transcript, {
+      text: 'offline reactive dictation',
+      submit: false,
+    });
+    await b.ack(switchStart2.session, true);
+    const finSec2 = await pOffline.nextEvent(3000);
+    assert.equal(finSec2?.event, 'finished');
+    assert.equal(finSec2.session, switchStart2.session);
+    assert.equal(finSec2.applied, true);
+
+    // 4c. start(..., { minSecurity: 'offline' }) selects offline provider and
+    // Consumer.connect(..., { minSecurity: 'offline' }) negotiates securityLevels.
+    const startSecPromise = b.start(null, { minSecurity: 'offline' });
+    const startSecEv = await pOffline.nextEvent(3000);
+    assert.equal(startSecEv?.event, 'start_session');
+    assert.equal(startSecEv.captured, true);
+    assert.equal(startSecEv.reason, 'consumer_start');
+    await pOffline.startResult(startSecEv.session, true);
+    const snapSec3 = await startSecPromise;
+    assert.equal(snapSec3.session, startSecEv.session);
+    assert.equal(snapSec3.provider, 'Node offline provider');
+    assert.equal(snapSec3.security_level, 'offline');
+    await b.cancel(snapSec3.session, 'user_cancelled');
+    const endSec3 = await pOffline.nextEvent(3000);
+    assert.equal(endSec3?.event, 'ended');
+    assert.equal(endSec3.session, snapSec3.session);
+    assert.equal(endSec3.code, 'user_cancelled');
+
+    const secConsumer = await Consumer.connect(
+      { id: 'node-sec', name: 'Node Secure' },
+      { endpoint, minSecurity: 'offline' },
+    );
+    assert.deepEqual(secConsumer.securityLevels, ['online', 'offline']);
+    secConsumer.close();
+
+    await sendControl(controlSock, { op: 'policy_reset' });
   } else {
     // Windows: test uncaptured Provider session lifecycle and processor handshake when Unix control socket is absent.
     const session = await p.begin();
@@ -638,6 +805,7 @@ try {
     });
     connections.push(processor);
     assert.equal(processor.role, 'processor');
+    assert.deepEqual(processor.securityLevels, ['online', 'offline']);
     for (const feat of PROCESSING_FEATURES) {
       assert.equal(processor.hasFeature(feat), true);
     }

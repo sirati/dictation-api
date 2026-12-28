@@ -54,6 +54,99 @@ let
     ];
   };
   systemUnit = nixos.config.systemd.user.services.dictation-api;
+
+  samplePolicy = {
+    security_levels = [
+      "online"
+      "self_hosted"
+      "offline"
+    ];
+    default_provider_security = "online";
+    provider_security = [
+      {
+        name = "Local Whisper";
+        security = "offline";
+      }
+    ];
+    app_security = [
+      {
+        executable_name = "keepassxc";
+        min_security = "offline";
+      }
+    ];
+  };
+  hmPolicy = lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [
+      stub
+      self.homeManagerModules.default
+      {
+        services.dictation-api = {
+          enable = true;
+          policy = samplePolicy;
+        };
+      }
+    ];
+  };
+  hmPolicyUnit = hmPolicy.config.systemd.user.services.dictation-api;
+  hmPolicyOverride = lib.evalModules {
+    specialArgs = { inherit pkgs; };
+    modules = [
+      stub
+      self.homeManagerModules.default
+      {
+        services.dictation-api = {
+          enable = true;
+          policy = samplePolicy;
+          environment.DICTATION_BROKER_POLICY = "/etc/dictation-api/custom-policy.json";
+        };
+      }
+    ];
+  };
+  hmPolicyOverrideUnit = hmPolicyOverride.config.systemd.user.services.dictation-api;
+  macPolicy = lib.evalModules {
+    specialArgs.pkgs = import nixpkgs { system = "aarch64-darwin"; };
+    modules = [
+      stub
+      self.homeManagerModules.default
+      {
+        services.dictation-api = {
+          enable = true;
+          policy = samplePolicy;
+        };
+      }
+    ];
+  };
+  macPolicyAgent = macPolicy.config.launchd.agents.dictation-api.config;
+  nixosPolicy = nixpkgs.lib.nixosSystem {
+    system = pkgs.stdenv.hostPlatform.system;
+    modules = [
+      self.nixosModules.default
+      {
+        services.dictation-api = {
+          enable = true;
+          policy = samplePolicy;
+        };
+        system.stateVersion = "26.05";
+      }
+    ];
+  };
+  nixosPolicyUnit = nixosPolicy.config.systemd.user.services.dictation-api;
+  nixosPolicyOverride = nixpkgs.lib.nixosSystem {
+    system = pkgs.stdenv.hostPlatform.system;
+    modules = [
+      self.nixosModules.default
+      {
+        services.dictation-api = {
+          enable = true;
+          policy = samplePolicy;
+          environment.DICTATION_BROKER_POLICY = "/etc/dictation-api/custom-policy.json";
+        };
+        system.stateVersion = "26.05";
+      }
+    ];
+  };
+  nixosPolicyOverrideUnit = nixosPolicyOverride.config.systemd.user.services.dictation-api;
 in
 assert unit.Install.WantedBy == [ "graphical-session.target" ];
 assert
@@ -69,9 +162,29 @@ assert
   ];
 assert agent.RunAtLoad && agent.Umask == 63;
 assert agent.ProcessType == "Interactive";
+assert !(systemUnit.environment ? DICTATION_BROKER_POLICY);
+assert !(agent.EnvironmentVariables ? DICTATION_BROKER_POLICY);
+assert nixosPolicyUnit.environment ? DICTATION_BROKER_POLICY;
+assert lib.hasSuffix "-dictation-broker-policy.json" nixosPolicyUnit.environment.DICTATION_BROKER_POLICY;
+assert
+  nixosPolicyOverrideUnit.environment.DICTATION_BROKER_POLICY
+  == "/etc/dictation-api/custom-policy.json";
+assert builtins.any (
+  entry:
+  lib.hasPrefix "\"DICTATION_BROKER_POLICY=" entry
+  && lib.hasSuffix "-dictation-broker-policy.json\"" entry
+) hmPolicyUnit.Service.Environment;
+assert builtins.any (
+  entry: entry == "\"DICTATION_BROKER_POLICY=/etc/dictation-api/custom-policy.json\""
+) hmPolicyOverrideUnit.Service.Environment;
+assert macPolicyAgent.EnvironmentVariables ? DICTATION_BROKER_POLICY;
+assert
+  lib.hasSuffix "-dictation-broker-policy.json"
+    macPolicyAgent.EnvironmentVariables.DICTATION_BROKER_POLICY;
 pkgs.runCommand "dictation-service-module-check" { } ''
   mkdir -p "$out"
   cat > "$out/home-manager-unit.json" <<'JSON'
   ${builtins.toJSON unit}
   JSON
+  cp ${nixosPolicyUnit.environment.DICTATION_BROKER_POLICY} "$out/policy.json"
 ''

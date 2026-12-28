@@ -2,11 +2,12 @@
 
 use dictation_protocol::{
     constants::{
-        CORE_FEATURES, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT, FEATURE_CONTEXT, FEATURE_END_INTENT,
-        FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT, FEATURE_VISUALIZATION,
-        FOCUS_QUERY_WINDOW, HELLO_TIMEOUT, OFFER_TIMEOUT, PROCESSING_FEATURES, PROTOCOL_MAJOR,
-        PROTOCOL_MINOR, PROVIDER_TIMEOUT, STALL_TIMEOUT, START_TIMEOUT, disconnected_codes,
-        end_reject_codes, ended_codes, error_codes, status_codes, status_states,
+        CORE_FEATURES, DEFAULT_SECURITY_LEVELS, DELIVERY_TIMEOUT, END_INTENT_TIMEOUT,
+        FEATURE_CONTEXT, FEATURE_END_INTENT, FEATURE_LIVE_TRANSCRIPT, FEATURE_LIVE_TRANSCRIPT_EDIT,
+        FEATURE_VISUALIZATION, FOCUS_QUERY_WINDOW, HELLO_TIMEOUT, OFFER_TIMEOUT,
+        PROCESSING_FEATURES, PROTOCOL_MAJOR, PROTOCOL_MINOR, PROVIDER_TIMEOUT, STALL_TIMEOUT,
+        START_TIMEOUT, disconnected_codes, end_reject_codes, ended_codes, error_codes,
+        security_levels, start_reasons, status_codes, status_states,
     },
     consumer::{ActiveStatusReply, ConsumerEvent, ConsumerRequest, EndReply, SessionSnapshot},
     provider::{BeginReply, ProviderEvent, ProviderRequest, ProviderRole},
@@ -15,13 +16,14 @@ use dictation_protocol::{
         LiveTranscript, LiveTranscriptEdit, Role, SessionPhase, SessionStatus, Transcript,
         VisualizationFrame,
     },
-    validation::intersect_features,
+    validation::{intersect_features, validate_security_level_list},
     wire::{CommandParseError, HelloMajorCheck, RawCommand},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
+    path::Path,
     time::{Duration, Instant},
 };
 
@@ -50,6 +52,7 @@ pub struct PeerIdentity {
     pub pid: u32,
     pub start_time: Option<u64>,
     pub app_instance: AppInstanceId,
+    pub executable_path: Option<String>,
 }
 
 impl PeerIdentity {
@@ -58,12 +61,52 @@ impl PeerIdentity {
             pid,
             start_time: None,
             app_instance: AppInstanceId::Pid(pid),
+            executable_path: None,
         }
     }
 }
 
-/// Local Broker policy knobs (RFC §1.2, §9).
-#[derive(Debug, Clone)]
+fn executable_basename(path: &str) -> Option<&str> {
+    path.rsplit(['/', '\\']).next().filter(|s| !s.is_empty())
+}
+
+/// Broker policy rule classifying a Provider's security level (RFC §5.5).
+///
+/// A rule matches when every specified (`Some`) field matches exactly (`executable_name` compares
+/// against the basename of the peer's kernel-verified `executable_path`). First matching rule wins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSecurityRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<ProviderRole>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    pub security: String,
+}
+
+/// Broker policy rule imposing a minimum Provider security level on a focused application (RFC §5.5).
+///
+/// A rule matches when every specified (`Some`) field matches exactly (`executable_name` compares
+/// against the basename of the verified `executable_path`). All matching rules combine via max rank.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppSecurityRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub min_security: String,
+}
+
+/// Local Broker policy knobs and security policy configuration (RFC §1.2, §5.5, §9).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct BrokerPolicy {
     /// Denied operations: `(optional role filter, op name, optional pid filter)`.
     pub denied_ops: Vec<(Option<Role>, String, Option<u32>)>,
@@ -77,6 +120,14 @@ pub struct BrokerPolicy {
     pub max_sessions: usize,
     /// Cap on concurrent authenticated connections per role (`Consumer` or `Provider`).
     pub max_conns: usize,
+    /// Broker-ordered Provider security levels from least secure (`[0]`) to most secure (RFC §5.5).
+    pub security_levels: Vec<String>,
+    /// Fallback Provider security level for unclassified Providers (defaults to `security_levels[0]`).
+    pub default_provider_security: Option<String>,
+    /// Ordered Provider classification rules (first match wins).
+    pub provider_security: Vec<ProviderSecurityRule>,
+    /// Application minimum security rules (all matches combine via max rank).
+    pub app_security: Vec<AppSecurityRule>,
 }
 
 impl Default for BrokerPolicy {
@@ -88,11 +139,168 @@ impl Default for BrokerPolicy {
             policy_reject_end: false,
             max_sessions: DEFAULT_MAX_SESSIONS,
             max_conns: DEFAULT_MAX_CONNS,
+            security_levels: DEFAULT_SECURITY_LEVELS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            default_provider_security: None,
+            provider_security: Vec::new(),
+            app_security: Vec::new(),
         }
     }
 }
 
 impl BrokerPolicy {
+    /// Load and strictly validate a JSON policy configuration file (fail closed on error).
+    pub fn from_json_file(path: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        let contents = std::fs::read_to_string(path)?;
+        let policy: Self = serde_json::from_str(&contents)?;
+        policy.validate()?;
+        Ok(policy)
+    }
+
+    /// Validate `security_levels`, `default_provider_security`, and all rule levels.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_security_level_list(&self.security_levels, "security_levels")
+            .map_err(|e| e.to_string())?;
+        if let Some(ref default_lvl) = self.default_provider_security {
+            if self.security_rank(default_lvl).is_none() {
+                return Err(format!(
+                    "default_provider_security '{default_lvl}' is not present in security_levels"
+                ));
+            }
+        }
+        for (idx, rule) in self.provider_security.iter().enumerate() {
+            if self.security_rank(&rule.security).is_none() {
+                return Err(format!(
+                    "provider_security[{idx}].security '{}' is not present in security_levels",
+                    rule.security
+                ));
+            }
+        }
+        for (idx, rule) in self.app_security.iter().enumerate() {
+            if self.security_rank(&rule.min_security).is_none() {
+                return Err(format!(
+                    "app_security[{idx}].min_security '{}' is not present in security_levels",
+                    rule.min_security
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the 0-based rank of `level` in `security_levels`, or `None` if unknown.
+    pub fn security_rank(&self, level: &str) -> Option<usize> {
+        self.security_levels.iter().position(|l| l == level)
+    }
+
+    /// Return true iff `actual` has rank >= `required` in `security_levels`.
+    pub fn satisfies_security(&self, actual: &str, required: &str) -> bool {
+        matches!(
+            (self.security_rank(actual), self.security_rank(required)),
+            (Some(a), Some(r)) if a >= r
+        )
+    }
+
+    /// Return the higher-ranked of two optional security levels.
+    pub fn max_security(&self, a: Option<&str>, b: Option<&str>) -> Option<String> {
+        match (
+            a.and_then(|s| self.security_rank(s).map(|r| (r, s))),
+            b.and_then(|s| self.security_rank(s).map(|r| (r, s))),
+        ) {
+            (Some((ra, sa)), Some((rb, sb))) => {
+                Some(if ra >= rb { sa } else { sb }.to_string())
+            }
+            (Some((_, s)), None) | (None, Some((_, s))) => Some(s.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    /// Return the fallback security level for unclassified Providers (`default_provider_security`
+    /// or `security_levels[0]`).
+    pub fn default_provider_security_level(&self) -> String {
+        if let Some(ref def) = self.default_provider_security {
+            if self.security_rank(def).is_some() {
+                return def.clone();
+            }
+        }
+        self.security_levels
+            .first()
+            .cloned()
+            .unwrap_or_else(|| security_levels::ONLINE.to_string())
+    }
+
+    /// Classify a Provider's security level according to `provider_security` (first match wins).
+    pub fn classify_provider(
+        &self,
+        name: &str,
+        role: ProviderRole,
+        executable_path: Option<&str>,
+    ) -> String {
+        let exe_name = executable_path.and_then(executable_basename);
+        for rule in &self.provider_security {
+            if let Some(ref want_name) = rule.name {
+                if want_name != name {
+                    continue;
+                }
+            }
+            if let Some(want_role) = rule.role {
+                if want_role != role {
+                    continue;
+                }
+            }
+            if let Some(ref want_exe_name) = rule.executable_name {
+                if exe_name != Some(want_exe_name.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ref want_exe_path) = rule.executable_path {
+                if executable_path != Some(want_exe_path.as_str()) {
+                    continue;
+                }
+            }
+            if self.security_rank(&rule.security).is_some() {
+                return rule.security.clone();
+            }
+        }
+        self.default_provider_security_level()
+    }
+
+    /// Compute the maximum `min_security` across all `app_security` rules matching the given identity.
+    pub fn app_min_security(
+        &self,
+        app_id: Option<&str>,
+        pid: Option<u32>,
+        executable_path: Option<&str>,
+    ) -> Option<String> {
+        let exe_name = executable_path.and_then(executable_basename);
+        let mut best: Option<String> = None;
+        for rule in &self.app_security {
+            if let Some(ref want_app_id) = rule.app_id {
+                if app_id != Some(want_app_id.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(want_pid) = rule.pid {
+                if pid != Some(want_pid) {
+                    continue;
+                }
+            }
+            if let Some(ref want_exe_name) = rule.executable_name {
+                if exe_name != Some(want_exe_name.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ref want_exe_path) = rule.executable_path {
+                if executable_path != Some(want_exe_path.as_str()) {
+                    continue;
+                }
+            }
+            best = self.max_security(best.as_deref(), Some(&rule.min_security));
+        }
+        best
+    }
+
     fn is_op_denied(&self, role: Role, op: &str, pid: u32) -> bool {
         self.denied_ops.iter().any(|(r, target_op, target_pid)| {
             target_op == op
@@ -134,6 +342,7 @@ enum PeerHandshake {
         minor: u32,
         application: ApplicationInfo,
         features: Vec<String>,
+        min_security: Option<String>,
     },
     Provider {
         #[allow(dead_code)]
@@ -141,6 +350,7 @@ enum PeerHandshake {
         name: String,
         role: ProviderRole,
         features: Vec<String>,
+        security_level: String,
     },
 }
 
@@ -165,14 +375,22 @@ impl Peer {
         }
     }
 
-    fn provider_info(&self) -> Option<(&str, ProviderRole, &[String])> {
+    fn consumer_min_security(&self) -> Option<&str> {
+        match &self.handshake {
+            Some(PeerHandshake::Consumer { min_security, .. }) => min_security.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn provider_info(&self) -> Option<(&str, ProviderRole, &[String], &str)> {
         match &self.handshake {
             Some(PeerHandshake::Provider {
                 name,
                 role,
                 features,
+                security_level,
                 ..
-            }) => Some((name, *role, features)),
+            }) => Some((name, *role, features, security_level)),
             _ => None,
         }
     }
@@ -199,6 +417,8 @@ impl Peer {
 struct FocusState {
     instance: AppInstanceId,
     window: Option<String>,
+    pid: Option<u32>,
+    executable_path: Option<String>,
     #[allow(dead_code)]
     epoch: u64,
     acquired_at: Instant,
@@ -231,6 +451,8 @@ struct Session {
     capture_provider_alive: bool,
     capture_provider_name: String,
     capture_provider_features: Vec<String>,
+    capture_security_level: String,
+    min_security: Option<String>,
     active_stage: Option<ConnId>,
     active_stage_features: Vec<String>,
     in_post_processing: bool,
@@ -322,6 +544,13 @@ impl Core {
         Self::default()
     }
 
+    pub fn with_policy(policy: BrokerPolicy) -> Self {
+        Self {
+            policy,
+            ..Self::default()
+        }
+    }
+
     /// Take all accumulated outbound actions in exact chronological order.
     pub fn drain_actions(&mut self) -> Vec<CoreAction> {
         std::mem::take(&mut self.actions)
@@ -383,8 +612,24 @@ impl Core {
 
     /// Record initial OS focus observed at startup if no focus event has occurred yet.
     pub fn initialize_focus(&mut self, instance: AppInstanceId, window: String, now: Instant) {
+        let pid = match &instance {
+            AppInstanceId::Pid(p) => Some(*p),
+            AppInstanceId::Group(_) => None,
+        };
+        self.initialize_focus_with_pid(instance, window, pid, None, now);
+    }
+
+    /// Record initial OS focus with verified PID and executable path if no focus event has occurred yet.
+    pub fn initialize_focus_with_pid(
+        &mut self,
+        instance: AppInstanceId,
+        window: String,
+        pid: Option<u32>,
+        executable_path: Option<String>,
+        now: Instant,
+    ) {
         if self.focus_epoch == 0 {
-            self.observe_activation(instance, window, now);
+            self.observe_activation_with_pid(instance, window, pid, executable_path, now);
         }
     }
 
@@ -395,9 +640,29 @@ impl Core {
     /// `query_active` and failed-`claim` anti-probing budgets. Activating another window inside
     /// the SAME already-focused `AppInstanceId` leaves budgets and subscriptions untouched (RFC §6.3).
     pub fn observe_activation(&mut self, instance: AppInstanceId, window: String, now: Instant) {
+        let pid = match &instance {
+            AppInstanceId::Pid(p) => Some(*p),
+            AppInstanceId::Group(_) => None,
+        };
+        self.observe_activation_with_pid(instance, window, pid, None, now);
+    }
+
+    /// Observe focus activation of `instance` / `window` with verified OS `pid` and `executable_path`.
+    pub fn observe_activation_with_pid(
+        &mut self,
+        instance: AppInstanceId,
+        window: String,
+        pid: Option<u32>,
+        executable_path: Option<String>,
+        now: Instant,
+    ) {
         if let Some(focus) = &mut self.focus {
             if focus.instance == instance {
                 focus.window = Some(window);
+                if pid.is_some() {
+                    focus.pid = pid;
+                    focus.executable_path = executable_path;
+                }
                 return;
             }
         }
@@ -405,6 +670,8 @@ impl Core {
         self.focus = Some(FocusState {
             instance,
             window: Some(window),
+            pid,
+            executable_path,
             epoch: self.focus_epoch,
             acquired_at: now,
             query_used: false,
@@ -423,6 +690,18 @@ impl Core {
         self.observe_activation(instance, window, now);
     }
 
+    /// Observe an internal window switch with verified OS `pid` and `executable_path`.
+    pub fn observe_internal_switch_with_pid(
+        &mut self,
+        instance: AppInstanceId,
+        window: String,
+        pid: Option<u32>,
+        executable_path: Option<String>,
+        now: Instant,
+    ) {
+        self.observe_activation_with_pid(instance, window, pid, executable_path, now);
+    }
+
     /// Observe OS window deactivation; ignores stale deactivations for non-current windows.
     pub fn observe_deactivation(&mut self, instance: &AppInstanceId, window: &str) {
         if self
@@ -439,9 +718,95 @@ impl Core {
         self.focus = None;
     }
 
+    /// Re-evaluate and update Broker-assigned `security_level` on all authenticated Providers.
+    fn reclassify_connected_providers(&mut self) {
+        for peer in self.peers.values_mut() {
+            let exe_path = peer.identity.executable_path.as_deref();
+            if let Some(PeerHandshake::Provider {
+                name,
+                role,
+                security_level,
+                ..
+            }) = &mut peer.handshake
+            {
+                *security_level = self.policy.classify_provider(name, *role, exe_path);
+            }
+        }
+    }
+
     /// Policy helpers (also exposed to the opt-in test control socket).
     pub fn policy_reset(&mut self) {
         self.policy = BrokerPolicy::default();
+        self.reclassify_connected_providers();
+    }
+
+    pub fn policy_set_security_levels(&mut self, levels: Vec<String>) -> Result<(), String> {
+        validate_security_level_list(&levels, "security_levels").map_err(|e| e.to_string())?;
+        self.policy.security_levels = levels;
+        if let Some(ref def) = self.policy.default_provider_security {
+            if self.policy.security_rank(def).is_none() {
+                self.policy.default_provider_security = None;
+            }
+        }
+        self.reclassify_connected_providers();
+        Ok(())
+    }
+
+    pub fn policy_set_provider_security(
+        &mut self,
+        provider: String,
+        security: String,
+    ) -> Result<(), String> {
+        if self.policy.security_rank(&security).is_none() {
+            return Err(format!("unknown security level '{security}'"));
+        }
+        self.policy.provider_security.retain(|r| {
+            !(r.name.as_deref() == Some(provider.as_str())
+                && r.role.is_none()
+                && r.executable_name.is_none()
+                && r.executable_path.is_none())
+        });
+        self.policy.provider_security.insert(
+            0,
+            ProviderSecurityRule {
+                name: Some(provider),
+                role: None,
+                executable_name: None,
+                executable_path: None,
+                security,
+            },
+        );
+        self.reclassify_connected_providers();
+        Ok(())
+    }
+
+    pub fn policy_set_app_security(
+        &mut self,
+        pid: u32,
+        min_security: Option<String>,
+    ) -> Result<(), String> {
+        let normalized = min_security.filter(|s| !s.is_empty());
+        if let Some(ref lvl) = normalized {
+            if self.policy.security_rank(lvl).is_none() {
+                return Err(format!("unknown security level '{lvl}'"));
+            }
+        }
+        self.policy.app_security.retain(|r| {
+            !(r.pid == Some(pid)
+                && r.app_id.is_none()
+                && r.executable_name.is_none()
+                && r.executable_path.is_none())
+        });
+        if let Some(lvl) = normalized {
+            self.policy.app_security.push(AppSecurityRule {
+                app_id: None,
+                executable_name: None,
+                executable_path: None,
+                pid: Some(pid),
+                min_security: lvl,
+            });
+        }
+        Ok(())
     }
 
     pub fn policy_deny_op(&mut self, role: Option<Role>, target_op: String, pid: Option<u32>) {
@@ -482,12 +847,9 @@ impl Core {
                 "another dictation session is currently starting or capturing",
             ));
         }
-        let Some((provider_id, provider_name, provider_features)) = self.select_capture_provider() else {
-            return Err(ApiError::new(
-                error_codes::PROVIDER_UNAVAILABLE,
-                "no capture provider connected",
-            ));
-        };
+        let focused_min = self.focused_app_min_security();
+        let (provider_id, provider_name, provider_features, provider_security) =
+            self.select_capture_provider(focused_min.as_deref())?;
 
         let session_id = self.alloc_session_id();
         self.sessions.insert(
@@ -498,6 +860,8 @@ impl Core {
                 capture_provider_alive: true,
                 capture_provider_name: provider_name,
                 capture_provider_features: provider_features.clone(),
+                capture_security_level: provider_security,
+                min_security: focused_min,
                 active_stage: Some(provider_id.clone()),
                 active_stage_features: provider_features,
                 in_post_processing: false,
@@ -534,6 +898,7 @@ impl Core {
                 target: None,
                 context: None,
                 features: Vec::new(),
+                reason: Some(start_reasons::BROKER_TRIGGER.into()),
             },
         );
         Ok(session_id)
@@ -1222,8 +1587,9 @@ impl Core {
                     minor,
                     application,
                     features,
+                    min_security,
                     ..
-                }) => Ok((minor, features, Some(application), None, None)),
+                }) => Ok((minor, features, Some(application), min_security, None, None)),
                 Ok(_) => Err(CommandParseError::InvalidArgument("expected hello".into())),
                 Err(e) => Err(e),
             },
@@ -1238,6 +1604,7 @@ impl Core {
                     minor,
                     features,
                     None,
+                    None,
                     Some(name),
                     Some(provider_role.unwrap_or_default()),
                 )),
@@ -1246,13 +1613,36 @@ impl Core {
             },
         };
 
-        let (peer_minor, peer_features, application, provider_name, provider_role) = match parsed {
+        let (
+            peer_minor,
+            peer_features,
+            application,
+            consumer_min_security,
+            provider_name,
+            provider_role,
+        ) = match parsed {
             Ok(v) => v,
             Err(err) => {
                 self.reply_error(conn, cmd.id, err.into_api_error());
                 return;
             }
         };
+
+        // RFC §5.5 & §6.1: Validate Consumer hello.min_security against Broker security_levels;
+        // fail closed with invalid_argument while keeping the connection open until HELLO_TIMEOUT.
+        if let Some(ref level) = consumer_min_security {
+            if self.policy.security_rank(level).is_none() {
+                self.reply_error(
+                    conn,
+                    cmd.id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!("unknown min_security level '{level}'"),
+                    ),
+                );
+                return;
+            }
+        }
 
         // RFC §4.1: Enforce connection limit; if exceeded on hello, reply limit_exceeded AND close.
         let authed_for_role = self
@@ -1293,6 +1683,20 @@ impl Core {
             negotiated.retain(|f| f != FEATURE_LIVE_TRANSCRIPT_EDIT);
         }
 
+        let provider_security = if role == Role::Provider {
+            let exe_path = self
+                .peers
+                .get(conn)
+                .and_then(|p| p.identity.executable_path.as_deref());
+            Some(self.policy.classify_provider(
+                provider_name.as_deref().unwrap(),
+                provider_role.unwrap_or_default(),
+                exe_path,
+            ))
+        } else {
+            None
+        };
+
         let peer = self.peers.get_mut(conn).unwrap();
         peer.hello_deadline = None;
         peer.handshake = Some(match role {
@@ -1300,12 +1704,14 @@ impl Core {
                 minor: effective_minor,
                 application: application.unwrap(),
                 features: negotiated.clone(),
+                min_security: consumer_min_security,
             },
             Role::Provider => PeerHandshake::Provider {
                 minor: effective_minor,
                 name: provider_name.unwrap(),
                 role: provider_role.unwrap_or_default(),
                 features: negotiated.clone(),
+                security_level: provider_security.unwrap(),
             },
         });
         match role {
@@ -1313,6 +1719,7 @@ impl Core {
             Role::Provider => self.provider_order.push(conn.to_string()),
         }
 
+        let announced_levels = self.policy.security_levels.clone();
         self.reply_ok(
             conn,
             cmd.id,
@@ -1320,6 +1727,7 @@ impl Core {
                 major: PROTOCOL_MAJOR,
                 minor: effective_minor,
                 features: negotiated,
+                security_levels: Some(announced_levels),
             },
         );
     }
@@ -1339,13 +1747,25 @@ impl Core {
                     ApiError::new(error_codes::INVALID_STATE, "hello already completed"),
                 );
             }
-            ConsumerRequest::Start { context } => self.consumer_start(conn, cmd_id, context, now),
+            ConsumerRequest::SetSecurity { min_security } => {
+                self.consumer_set_security(conn, cmd_id, min_security);
+            }
+            ConsumerRequest::Start {
+                context,
+                min_security,
+            } => self.consumer_start(conn, cmd_id, context, min_security, now),
             ConsumerRequest::Accept { session, context } => {
                 self.consumer_accept(conn, cmd_id, session, context, now);
             }
-            ConsumerRequest::Decline { session } => self.consumer_decline(conn, cmd_id, session),
+            ConsumerRequest::Decline {
+                session,
+                min_security,
+            } => self.consumer_decline(conn, cmd_id, session, min_security, now),
             ConsumerRequest::QueryActive => self.consumer_query_active(conn, cmd_id, now),
-            ConsumerRequest::Claim { context } => self.consumer_claim(conn, cmd_id, context),
+            ConsumerRequest::Claim {
+                context,
+                min_security,
+            } => self.consumer_claim(conn, cmd_id, context, min_security),
             ConsumerRequest::Context { session, context } => {
                 self.consumer_context(conn, cmd_id, session, context);
             }
@@ -1366,11 +1786,70 @@ impl Core {
         }
     }
 
+    fn consumer_set_security(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        min_security: Option<String>,
+    ) {
+        let Some(pid) = self.peers.get(conn).map(|p| p.identity.pid) else {
+            return;
+        };
+
+        if self.policy.is_op_denied(Role::Consumer, "set_security", pid) {
+            self.reply_error(
+                conn,
+                cmd_id,
+                ApiError::new(
+                    error_codes::NOT_AUTHORIZED,
+                    "set_security disallowed by policy",
+                ),
+            );
+            return;
+        }
+
+        if let Some(ref lvl) = min_security {
+            if self.policy.security_rank(lvl).is_none() {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!("unknown min_security level '{lvl}'"),
+                    ),
+                );
+                return;
+            }
+        }
+
+        if let Some(peer) = self.peers.get_mut(conn) {
+            if let Some(PeerHandshake::Consumer {
+                min_security: standing,
+                ..
+            }) = &mut peer.handshake
+            {
+                *standing = min_security.clone();
+            }
+        }
+
+        // RFC §6.1: Raise (never lower) session.min_security on all non-terminal sessions owned by conn.
+        if let Some(ref lvl) = min_security {
+            for s in self.sessions.values_mut() {
+                if s.target.as_deref() == Some(conn) {
+                    s.min_security = self.policy.max_security(s.min_security.as_deref(), Some(lvl));
+                }
+            }
+        }
+
+        self.reply_ok(conn, cmd_id, &EmptyOk {});
+    }
+
     fn consumer_start(
         &mut self,
         conn: &str,
         cmd_id: u32,
         context: Option<DictationContext>,
+        min_security: Option<String>,
         now: Instant,
     ) {
         let Some(peer) = self.peers.get(conn) else {
@@ -1378,6 +1857,7 @@ impl Core {
         };
         let pid = peer.identity.pid;
         let caller_instance = peer.identity.app_instance.clone();
+        let caller_standing = peer.consumer_min_security().map(str::to_string);
         let (app_info, consumer_features) = match peer.consumer_info() {
             Some((a, f)) => (a.clone(), f.to_vec()),
             None => return,
@@ -1406,7 +1886,7 @@ impl Core {
             return;
         }
 
-        // 3. Context feature check.
+        // 3. Context feature check and min_security membership validation.
         if context.is_some() && !consumer_features.iter().any(|f| f == FEATURE_CONTEXT) {
             self.reply_error(
                 conn,
@@ -1417,6 +1897,19 @@ impl Core {
                 ),
             );
             return;
+        }
+        if let Some(ref req_min) = min_security {
+            if self.policy.security_rank(req_min).is_none() {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!("unknown min_security level '{req_min}'"),
+                    ),
+                );
+                return;
+            }
         }
 
         // 4. Concurrent session limit check.
@@ -1461,18 +1954,23 @@ impl Core {
             return;
         }
 
-        // 6. Capture Provider availability check.
-        let Some((provider_id, provider_name, provider_features)) = self.select_capture_provider() else {
-            self.reply_error(
-                conn,
-                cmd_id,
-                ApiError::new(
-                    error_codes::PROVIDER_UNAVAILABLE,
-                    "no capture provider connected",
-                ),
-            );
-            return;
-        };
+        // 6. Capture Provider availability & security check (RFC §5.5, §6.2).
+        let focused_min = self.focused_app_min_security();
+        let eff_min = self
+            .policy
+            .max_security(caller_standing.as_deref(), min_security.as_deref());
+        let eff_min = self
+            .policy
+            .max_security(eff_min.as_deref(), focused_min.as_deref());
+
+        let (provider_id, provider_name, provider_features, provider_security) =
+            match self.select_capture_provider(eff_min.as_deref()) {
+                Ok(p) => p,
+                Err(err) => {
+                    self.reply_error(conn, cmd_id, err);
+                    return;
+                }
+            };
 
         let active_features = intersect_features(&provider_features, &consumer_features);
         let target_meta = if self.policy.omit_target {
@@ -1495,6 +1993,8 @@ impl Core {
                 capture_provider_alive: true,
                 capture_provider_name: provider_name,
                 capture_provider_features: provider_features.clone(),
+                capture_security_level: provider_security,
+                min_security: eff_min,
                 active_stage: Some(provider_id.clone()),
                 active_stage_features: provider_features,
                 in_post_processing: false,
@@ -1532,6 +2032,7 @@ impl Core {
                 target: target_meta,
                 context: forwarded_context,
                 features: active_features,
+                reason: Some(start_reasons::CONSUMER_START.into()),
             },
         );
     }
@@ -1592,6 +2093,7 @@ impl Core {
             return;
         }
 
+        let acceptor_min_security = self.consumer_effective_min_security(conn);
         let s = self.sessions.get_mut(&session).unwrap();
         let siblings: Vec<ConnId> = s
             .pending_offers
@@ -1600,6 +2102,9 @@ impl Core {
             .collect();
         s.offer_deadline = None;
         s.target = Some(conn.to_string());
+        s.min_security = self
+            .policy
+            .max_security(s.min_security.as_deref(), acceptor_min_security.as_deref());
 
         let is_delivering = s.phase == LifecyclePhase::Delivering;
         if !is_delivering {
@@ -1609,6 +2114,7 @@ impl Core {
         let capture_provider_alive = s.capture_provider_alive;
         let capture_provider_id = s.capture_provider.clone();
         let capture_provider_name = s.capture_provider_name.clone();
+        let capture_security_level = s.capture_security_level.clone();
         let in_post_processing = s.in_post_processing;
         let active_stage = s.active_stage.clone();
         let active_stage_features = s.active_stage_features.clone();
@@ -1699,6 +2205,7 @@ impl Core {
             &SessionSnapshot {
                 session: session.clone(),
                 provider: capture_provider_name,
+                security_level: Some(capture_security_level),
                 features: active_features,
                 status,
                 latest_transcript,
@@ -1717,7 +2224,14 @@ impl Core {
         }
     }
 
-    fn consumer_decline(&mut self, conn: &str, cmd_id: u32, session: String) {
+    fn consumer_decline(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        session: String,
+        min_security: Option<String>,
+        now: Instant,
+    ) {
         let Some(s) = self.sessions.get(&session) else {
             self.reply_error(
                 conn,
@@ -1743,6 +2257,110 @@ impl Core {
                 cmd_id,
                 ApiError::new(error_codes::UNKNOWN_SESSION, "session is not offered to caller"),
             );
+            return;
+        }
+
+        if let Some(req_min) = min_security {
+            let Some(req_rank) = self.policy.security_rank(&req_min) else {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!("unknown min_security level '{req_min}'"),
+                    ),
+                );
+                return;
+            };
+            let capture_rank = self.policy.security_rank(&s.capture_security_level);
+            if capture_rank.is_some_and(|cr| req_rank <= cr) {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!(
+                            "decline min_security '{}' must be strictly higher than provider security_level '{}'",
+                            req_min, s.capture_security_level
+                        ),
+                    ),
+                );
+                return;
+            }
+
+            let caller_still_focused = self
+                .peers
+                .get(conn)
+                .is_some_and(|p| self.is_instance_focused(&p.identity.app_instance));
+
+            self.reply_ok(conn, cmd_id, &EmptyOk {});
+
+            // RFC §5.5 & §6.2: Abort insecure session fail-closed (NEVER emit target_updated(false)!).
+            let s = self.sessions.remove(&session).unwrap();
+            for other in s.pending_offers {
+                if other != conn {
+                    self.emit_consumer(
+                        &other,
+                        ConsumerEvent::Ended {
+                            session: session.clone(),
+                            code: ended_codes::OFFER_EXPIRED.into(),
+                            message: Some("offer rejected for insufficient security".into()),
+                        },
+                    );
+                }
+            }
+            if s.phase == LifecyclePhase::Capturing {
+                self.notify_active_cleared(&session, None);
+            }
+            if s.phase == LifecyclePhase::Delivering {
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                    self.emit_provider(
+                        &s.capture_provider,
+                        ProviderEvent::Finished {
+                            session: session.clone(),
+                            applied: false,
+                            transcript: None,
+                            message: Some("declined: insufficient security".into()),
+                        },
+                    );
+                }
+            } else {
+                if s.capture_provider_alive && self.peers.contains_key(&s.capture_provider) {
+                    self.emit_provider(
+                        &s.capture_provider,
+                        ProviderEvent::Ended {
+                            session: session.clone(),
+                            code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                            message: Some("consumer requires higher provider security".into()),
+                        },
+                    );
+                }
+                if s.in_post_processing {
+                    if let Some(proc_id) = &s.active_stage {
+                        if proc_id != &s.capture_provider && self.peers.contains_key(proc_id) {
+                            self.emit_provider(
+                                proc_id,
+                                ProviderEvent::Ended {
+                                    session: session.clone(),
+                                    code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                                    message: Some(
+                                        "consumer requires higher provider security".into(),
+                                    ),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+
+            if caller_still_focused {
+                let focused_min = self.focused_app_min_security();
+                let switch_min = self
+                    .policy
+                    .max_security(Some(&req_min), focused_min.as_deref())
+                    .unwrap_or(req_min);
+                self.dispatch_security_switch(&switch_min, now);
+            }
             return;
         }
 
@@ -1881,7 +2499,26 @@ impl Core {
             f.query_used = true;
         }
 
-        let external = self.find_external_capturing_session(&caller_instance);
+        let caller_standing = self
+            .peers
+            .get(conn)
+            .and_then(Peer::consumer_min_security)
+            .map(str::to_string);
+        let focused_min = self.focused_app_min_security();
+        let eff_standing_min = self
+            .policy
+            .max_security(caller_standing.as_deref(), focused_min.as_deref());
+
+        let external = self
+            .find_external_capturing_session(&caller_instance)
+            .filter(|sid| {
+                let Some(req) = eff_standing_min.as_deref() else {
+                    return true;
+                };
+                self.sessions
+                    .get(sid)
+                    .is_some_and(|s| self.policy.satisfies_security(&s.capture_security_level, req))
+            });
         if let Some(sid) = external {
             if let Some(f) = &mut self.focus {
                 f.active_watchers.insert(conn.to_string(), sid);
@@ -1892,12 +2529,19 @@ impl Core {
         }
     }
 
-    fn consumer_claim(&mut self, conn: &str, cmd_id: u32, context: Option<DictationContext>) {
+    fn consumer_claim(
+        &mut self,
+        conn: &str,
+        cmd_id: u32,
+        context: Option<DictationContext>,
+        min_security: Option<String>,
+    ) {
         let Some(peer) = self.peers.get(conn) else {
             return;
         };
         let pid = peer.identity.pid;
         let caller_instance = peer.identity.app_instance.clone();
+        let caller_standing = peer.consumer_min_security().map(str::to_string);
         let (app_info, consumer_features) = match peer.consumer_info() {
             Some((a, f)) => (a.clone(), f.to_vec()),
             None => return,
@@ -1934,6 +2578,19 @@ impl Core {
             );
             return;
         }
+        if let Some(ref req_min) = min_security {
+            if self.policy.security_rank(req_min).is_none() {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INVALID_ARGUMENT,
+                        format!("unknown min_security level '{req_min}'"),
+                    ),
+                );
+                return;
+            }
+        }
 
         if self.focus.as_ref().is_some_and(|f| f.failed_claims >= 1) {
             self.reply_error(
@@ -1962,6 +2619,39 @@ impl Core {
             return;
         };
 
+        let focused_min = self.focused_app_min_security();
+        let eff_min = self
+            .policy
+            .max_security(caller_standing.as_deref(), min_security.as_deref());
+        let eff_min = self
+            .policy
+            .max_security(eff_min.as_deref(), focused_min.as_deref());
+
+        if let Some(ref req_min) = eff_min {
+            let cap_sec = self
+                .sessions
+                .get(&sid)
+                .unwrap()
+                .capture_security_level
+                .as_str();
+            if !self.policy.satisfies_security(cap_sec, req_min) {
+                if let Some(f) = &mut self.focus {
+                    f.failed_claims = f.failed_claims.saturating_add(1);
+                }
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INSUFFICIENT_SECURITY,
+                        format!(
+                            "active session security level '{cap_sec}' does not satisfy min_security '{req_min}'"
+                        ),
+                    ),
+                );
+                return;
+            }
+        }
+
         // Suppress active_cleared on the winning claimer (and notify any other watcher).
         self.notify_active_cleared(&sid, Some(conn));
 
@@ -1973,10 +2663,14 @@ impl Core {
         // RFC §6.3: Clear prior live edit and replace stored context while keeping monotonic last_edit_revision.
         s.latest_live_edit = None;
         s.latest_context = context.clone();
+        s.min_security = self
+            .policy
+            .max_security(s.min_security.as_deref(), eff_min.as_deref());
 
         let active_features = intersect_features(&s.capture_provider_features, &consumer_features);
         let provider_id = s.capture_provider.clone();
         let provider_name = s.capture_provider_name.clone();
+        let capture_security_level = s.capture_security_level.clone();
         let status = s.status.clone();
         let latest_transcript = if consumer_features
             .iter()
@@ -2039,6 +2733,7 @@ impl Core {
             &SessionSnapshot {
                 session: sid,
                 provider: provider_name,
+                security_level: Some(capture_security_level),
                 features: active_features,
                 status,
                 latest_transcript,
@@ -2482,10 +3177,11 @@ impl Core {
             return;
         };
         let pid = peer.identity.pid;
-        let (provider_name, provider_role, provider_features) = match peer.provider_info() {
-            Some((n, r, f)) => (n.to_string(), r, f.to_vec()),
-            None => return,
-        };
+        let (provider_name, provider_role, provider_features, provider_security) =
+            match peer.provider_info() {
+                Some((n, r, f, s)) => (n.to_string(), r, f.to_vec(), s.to_string()),
+                None => return,
+            };
 
         if self.policy.is_op_denied(Role::Provider, "begin", pid) {
             self.reply_error(
@@ -2540,6 +3236,26 @@ impl Core {
             return;
         }
 
+        // RFC §5.5 & §7.2: Proactive begin rejection and automatic security_switch.
+        let focused_min = self.focused_app_min_security();
+        if let Some(ref req_min) = focused_min {
+            if !self.policy.satisfies_security(&provider_security, req_min) {
+                self.reply_error(
+                    conn,
+                    cmd_id,
+                    ApiError::new(
+                        error_codes::INSUFFICIENT_SECURITY,
+                        format!(
+                            "provider security level '{}' does not satisfy focused application minimum '{}'",
+                            provider_security, req_min
+                        ),
+                    ),
+                );
+                self.dispatch_security_switch(req_min, now);
+                return;
+            }
+        }
+
         let session_id = self.alloc_session_id();
         self.sessions.insert(
             session_id.clone(),
@@ -2549,6 +3265,8 @@ impl Core {
                 capture_provider_alive: true,
                 capture_provider_name: provider_name,
                 capture_provider_features: provider_features.clone(),
+                capture_security_level: provider_security,
+                min_security: focused_min,
                 active_stage: Some(conn.to_string()),
                 active_stage_features: provider_features,
                 in_post_processing: false,
@@ -2596,6 +3314,7 @@ impl Core {
         let provider_id = s.capture_provider.clone();
         let provider_name = s.capture_provider_name.clone();
         let provider_features = s.capture_provider_features.clone();
+        let provider_security = s.capture_security_level.clone();
 
         let offered: Vec<(ConnId, Vec<String>)> = match &self.focus {
             Some(focus) => self
@@ -2640,6 +3359,7 @@ impl Core {
                 ConsumerEvent::Offer {
                     session: session_id.to_string(),
                     provider: provider_name.clone(),
+                    security_level: Some(provider_security.clone()),
                     features,
                 },
             );
@@ -2711,6 +3431,8 @@ impl Core {
         let start_cmd = s.start_consumer_cmd_id.take();
         let provider_name = s.capture_provider_name.clone();
         let provider_features = s.capture_provider_features.clone();
+        let capture_security_level = s.capture_security_level.clone();
+        let existing_min = s.min_security.clone();
         let status = s.status.clone();
         let last_edit_rev = s.last_edit_revision;
 
@@ -2730,6 +3452,7 @@ impl Core {
                 &SessionSnapshot {
                     session,
                     provider: provider_name,
+                    security_level: Some(capture_security_level),
                     features: active_features,
                     status,
                     latest_transcript: None,
@@ -2737,7 +3460,32 @@ impl Core {
                 },
             );
         } else {
-            // Broker-triggered start_session(captured: false) -> offer or uncaptured (RFC §7.2).
+            // Broker-triggered or security_switch start_session(captured: false) ->
+            // enforce session.min_security and focused app security floor before offering (RFC §5.5, §7.2).
+            let focused_min = self.focused_app_min_security();
+            let required_min = self
+                .policy
+                .max_security(existing_min.as_deref(), focused_min.as_deref());
+            if let Some(ref req) = required_min {
+                if !self.policy.satisfies_security(&capture_security_level, req) {
+                    self.sessions.remove(&session);
+                    self.emit_provider(
+                        conn,
+                        ProviderEvent::Ended {
+                            session,
+                            code: ended_codes::INSUFFICIENT_SECURITY.into(),
+                            message: Some(
+                                "focused application requires higher provider security".into(),
+                            ),
+                        },
+                    );
+                    self.dispatch_security_switch(req, now);
+                    return;
+                }
+            }
+            if let Some(s) = self.sessions.get_mut(&session) {
+                s.min_security = required_min;
+            }
             self.issue_initial_offers_or_uncaptured(&session, now);
         }
     }
@@ -3420,10 +4168,14 @@ impl Core {
             self.notify_active_cleared(&session, None);
         }
 
-        // RFC §7.4: Populate processor chain on capture completion unless post_process == false
-        // or empty submit-only transcript.
+        // RFC §7.4 & §5.5: Populate security-gated processor chain on capture completion unless
+        // post_process == false or empty submit-only transcript.
         if !in_post_processing && post_process != Some(false) && !transcript.text.is_empty() {
-            let processors = self.connected_processors();
+            let session_min = self
+                .sessions
+                .get(&session)
+                .and_then(|s| s.min_security.clone());
+            let processors = self.connected_processors(session_min.as_deref());
             if let Some(s) = self.sessions.get_mut(&session) {
                 s.remaining_processors = processors;
             }
@@ -3432,9 +4184,13 @@ impl Core {
         self.advance_pipeline(&session, transcript, now);
     }
 
-    /// Dispatch `transcript` to the next live `"processor"` stage in `remaining_processors`,
-    /// or perform final delivery / uncaptured completion when no more processors remain (RFC §7.4, §7.5).
+    /// Dispatch `transcript` to the next live qualifying `"processor"` stage in `remaining_processors`,
+    /// or perform final delivery / uncaptured completion when no more processors remain (RFC §5.5, §7.4, §7.5).
     fn advance_pipeline(&mut self, session_id: &str, transcript: Transcript, now: Instant) {
+        let session_min = self
+            .sessions
+            .get(session_id)
+            .and_then(|s| s.min_security.clone());
         let next_proc = loop {
             let candidate = self
                 .sessions
@@ -3443,10 +4199,15 @@ impl Core {
             let Some(proc_id) = candidate else {
                 break None;
             };
-            if let Some((_, ProviderRole::Processor, feats)) =
+            if let Some((_, ProviderRole::Processor, feats, sec_level)) =
                 self.peers.get(&proc_id).and_then(Peer::provider_info)
             {
-                break Some((proc_id, feats.to_vec()));
+                let allowed = session_min
+                    .as_deref()
+                    .is_none_or(|req| self.policy.satisfies_security(sec_level, req));
+                if allowed {
+                    break Some((proc_id, feats.to_vec()));
+                }
             }
         };
 
@@ -3745,25 +4506,176 @@ impl Core {
             .is_some_and(|p| p.has_feature(feature))
     }
 
-    fn select_capture_provider(&self) -> Option<(ConnId, String, Vec<String>)> {
-        self.provider_order.iter().find_map(|pid| {
-            let peer = self.peers.get(pid)?;
-            let (name, role, feats) = peer.provider_info()?;
-            if role != ProviderRole::Capture {
-                return None;
-            }
-            Some((pid.clone(), name.to_string(), feats.to_vec()))
-        })
+    /// Compute the effective minimum security level for a single authenticated Consumer peer
+    /// (max of its standing `min_security` and matching `app_security` rules).
+    fn consumer_effective_min_security(&self, conn: &str) -> Option<String> {
+        let peer = self.peers.get(conn)?;
+        let (app_info, _) = peer.consumer_info()?;
+        let rule_min = self.policy.app_min_security(
+            Some(&app_info.id),
+            Some(peer.identity.pid),
+            peer.identity.executable_path.as_deref(),
+        );
+        self.policy
+            .max_security(peer.consumer_min_security(), rule_min.as_deref())
     }
 
-    fn connected_processors(&self) -> VecDeque<ConnId> {
+    /// Compute the effective minimum security level for the currently focused Application Instance
+    /// (RFC §5.5). Returns `None` when no application holds focus (focus isolation).
+    fn focused_app_min_security(&self) -> Option<String> {
+        let focus = self.focus.as_ref()?;
+        let mut best: Option<String> = None;
+
+        // (c) app_security rules matching focused PID / executable_path (for non-DDP apps as well).
+        let focus_rule = self.policy.app_min_security(
+            None,
+            focus.pid,
+            focus.executable_path.as_deref(),
+        );
+        best = self.policy.max_security(best.as_deref(), focus_rule.as_deref());
+
+        // (a) standing min_security and (b) app_security rules for all authenticated Consumers in focus.instance.
+        for peer in self.peers.values() {
+            if peer.role != Role::Consumer || peer.identity.app_instance != focus.instance {
+                continue;
+            }
+            let Some((app_info, _)) = peer.consumer_info() else {
+                continue;
+            };
+            best = self
+                .policy
+                .max_security(best.as_deref(), peer.consumer_min_security());
+            let peer_rule = self.policy.app_min_security(
+                Some(&app_info.id),
+                Some(peer.identity.pid),
+                peer.identity.executable_path.as_deref(),
+            );
+            best = self.policy.max_security(best.as_deref(), peer_rule.as_deref());
+        }
+
+        best
+    }
+
+    /// Automatically initiate an uncaptured replacement session on a qualifying `"capture"`
+    /// Provider (`start_session(captured: false, features: [], reason: "security_switch")`, RFC §5.5).
+    fn dispatch_security_switch(&mut self, min_security: &str, now: Instant) {
+        if self.sessions.len() >= self.policy.max_sessions {
+            return;
+        }
+        if self.sessions.values().any(Session::is_capturing_slot) {
+            return;
+        }
+        let Ok((provider_id, provider_name, provider_features, provider_security)) =
+            self.select_capture_provider(Some(min_security))
+        else {
+            return;
+        };
+
+        let session_id = self.alloc_session_id();
+        self.sessions.insert(
+            session_id.clone(),
+            Session {
+                id: session_id.clone(),
+                capture_provider: provider_id.clone(),
+                capture_provider_alive: true,
+                capture_provider_name: provider_name,
+                capture_provider_features: provider_features.clone(),
+                capture_security_level: provider_security,
+                min_security: Some(min_security.to_string()),
+                active_stage: Some(provider_id.clone()),
+                active_stage_features: provider_features,
+                in_post_processing: false,
+                any_processor_ran: false,
+                remaining_processors: VecDeque::new(),
+                stage_transcript: None,
+                phase: LifecyclePhase::Starting,
+                target: None,
+                start_consumer_cmd_id: None,
+                start_deadline: Some(now + START_TIMEOUT),
+                pending_offers: Vec::new(),
+                offer_deadline: None,
+                pending_transcript: None,
+                delivery_deadline: None,
+                status: SessionStatus::initial_capturing(),
+                latest_transcript: None,
+                last_revision: 0,
+                latest_live_edit: None,
+                last_edit_revision: 0,
+                latest_context: None,
+                pending_end: None,
+                last_request_id: 0,
+                last_activity: now,
+                vis_last_sent: None,
+                vis_pending: None,
+                vis_flush_at: None,
+            },
+        );
+
+        self.emit_provider(
+            &provider_id,
+            ProviderEvent::StartSession {
+                session: session_id,
+                captured: false,
+                target: None,
+                context: None,
+                features: Vec::new(),
+                reason: Some(start_reasons::SECURITY_SWITCH.into()),
+            },
+        );
+    }
+
+    fn select_capture_provider(
+        &self,
+        min_security: Option<&str>,
+    ) -> Result<(ConnId, String, Vec<String>, String), ApiError> {
+        let mut any_capture = false;
+        for pid in &self.provider_order {
+            let Some(peer) = self.peers.get(pid) else {
+                continue;
+            };
+            let Some((name, role, feats, sec_level)) = peer.provider_info() else {
+                continue;
+            };
+            if role != ProviderRole::Capture {
+                continue;
+            }
+            any_capture = true;
+            let allowed = min_security
+                .is_none_or(|req| self.policy.satisfies_security(sec_level, req));
+            if allowed {
+                return Ok((
+                    pid.clone(),
+                    name.to_string(),
+                    feats.to_vec(),
+                    sec_level.to_string(),
+                ));
+            }
+        }
+        if !any_capture {
+            Err(ApiError::new(
+                error_codes::PROVIDER_UNAVAILABLE,
+                "no capture provider connected",
+            ))
+        } else {
+            Err(ApiError::new(
+                error_codes::INSUFFICIENT_SECURITY,
+                "no connected capture provider satisfies min_security",
+            ))
+        }
+    }
+
+    fn connected_processors(&self, min_security: Option<&str>) -> VecDeque<ConnId> {
         self.provider_order
             .iter()
             .filter(|pid| {
                 self.peers
                     .get(pid.as_str())
-                    .and_then(Peer::provider_role)
-                    == Some(ProviderRole::Processor)
+                    .and_then(Peer::provider_info)
+                    .is_some_and(|(_, role, _, sec_level)| {
+                        role == ProviderRole::Processor
+                            && min_security
+                                .is_none_or(|req| self.policy.satisfies_security(sec_level, req))
+                    })
             })
             .cloned()
             .collect()

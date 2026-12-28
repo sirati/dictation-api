@@ -322,12 +322,32 @@ impl Connection {
     }
 }
 
+fn resolve_hello_security_levels(
+    connection: &Connection,
+    levels: Option<Vec<String>>,
+) -> Result<Vec<String>> {
+    match levels {
+        Some(levels) => {
+            if let Err(err) = validate_security_level_list(&levels, "security_levels") {
+                let _ = connection.close();
+                return Err(Error::InvalidResponse(err.to_string()));
+            }
+            Ok(levels)
+        }
+        None => Ok(DEFAULT_SECURITY_LEVELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()),
+    }
+}
+
 /// High-level DDP 0.1 Consumer client (performs `hello` on `connect`).
 #[derive(Clone)]
 pub struct Consumer {
     connection: Connection,
     protocol_minor: u32,
     features: Vec<String>,
+    security_levels: Vec<String>,
 }
 
 impl Consumer {
@@ -337,8 +357,19 @@ impl Consumer {
         features: Vec<String>,
         endpoint: Option<&Path>,
     ) -> Result<Self> {
+        Self::connect_with_security(application, features, None, endpoint)
+    }
+
+    /// Connect to the Consumer endpoint via `endpoint.json` (or default) and perform `hello`
+    /// with an optional standing `min_security` requirement (RFC §5.5, §6.1).
+    pub fn connect_with_security(
+        application: ApplicationInfo,
+        features: Vec<String>,
+        min_security: Option<String>,
+        endpoint: Option<&Path>,
+    ) -> Result<Self> {
         let connection = Connection::connect(Role::Consumer, endpoint)?;
-        Self::from_connection(connection, application, features)
+        Self::from_connection_with_security(connection, application, features, min_security)
     }
 
     /// Connect directly to a Consumer socket/pipe path and perform `hello`.
@@ -347,8 +378,19 @@ impl Consumer {
         features: Vec<String>,
         socket_path: &Path,
     ) -> Result<Self> {
+        Self::connect_path_with_security(application, features, None, socket_path)
+    }
+
+    /// Connect directly to a Consumer socket/pipe path and perform `hello`
+    /// with an optional standing `min_security` requirement (RFC §5.5, §6.1).
+    pub fn connect_path_with_security(
+        application: ApplicationInfo,
+        features: Vec<String>,
+        min_security: Option<String>,
+        socket_path: &Path,
+    ) -> Result<Self> {
         let connection = Connection::connect_path(Role::Consumer, socket_path)?;
-        Self::from_connection(connection, application, features)
+        Self::from_connection_with_security(connection, application, features, min_security)
     }
 
     /// Complete the Consumer `hello` handshake over an existing `Connection`.
@@ -357,11 +399,23 @@ impl Consumer {
         application: ApplicationInfo,
         features: Vec<String>,
     ) -> Result<Self> {
+        Self::from_connection_with_security(connection, application, features, None)
+    }
+
+    /// Complete the Consumer `hello` handshake over an existing `Connection`
+    /// with an optional standing `min_security` requirement (RFC §5.5, §6.1).
+    pub fn from_connection_with_security(
+        connection: Connection,
+        application: ApplicationInfo,
+        features: Vec<String>,
+        min_security: Option<String>,
+    ) -> Result<Self> {
         let reply: HelloReply = connection.request_typed(&ConsumerRequest::Hello {
             major: PROTOCOL_MAJOR,
             minor: PROTOCOL_MINOR,
             application,
             features,
+            min_security,
         })?;
         if reply.major != PROTOCOL_MAJOR {
             let _ = connection.close();
@@ -370,10 +424,12 @@ impl Consumer {
                 reply.major
             )));
         }
+        let security_levels = resolve_hello_security_levels(&connection, reply.security_levels)?;
         Ok(Self {
             connection,
             protocol_minor: reply.minor,
             features: reply.features,
+            security_levels,
         })
     }
 
@@ -383,6 +439,10 @@ impl Consumer {
 
     pub fn features(&self) -> &[String] {
         &self.features
+    }
+
+    pub fn security_levels(&self) -> &[String] {
+        &self.security_levels
     }
 
     pub fn has_feature(&self, feature: &str) -> bool {
@@ -397,9 +457,26 @@ impl Consumer {
         self.connection.close()
     }
 
+    pub fn set_security(&self, min_security: Option<String>) -> Result<()> {
+        let _: EmptyOk = self
+            .connection
+            .request_typed(&ConsumerRequest::SetSecurity { min_security })?;
+        Ok(())
+    }
+
     pub fn start(&self, context: Option<DictationContext>) -> Result<SessionSnapshot> {
-        self.connection
-            .request_typed(&ConsumerRequest::Start { context })
+        self.start_with_security(context, None)
+    }
+
+    pub fn start_with_security(
+        &self,
+        context: Option<DictationContext>,
+        min_security: Option<String>,
+    ) -> Result<SessionSnapshot> {
+        self.connection.request_typed(&ConsumerRequest::Start {
+            context,
+            min_security,
+        })
     }
 
     pub fn accept(
@@ -414,8 +491,17 @@ impl Consumer {
     }
 
     pub fn decline(&self, session: &str) -> Result<()> {
+        self.decline_with_security(session, None)
+    }
+
+    pub fn decline_with_security(
+        &self,
+        session: &str,
+        min_security: Option<String>,
+    ) -> Result<()> {
         let _: EmptyOk = self.connection.request_typed(&ConsumerRequest::Decline {
             session: session.to_string(),
+            min_security,
         })?;
         Ok(())
     }
@@ -428,8 +514,18 @@ impl Consumer {
     }
 
     pub fn claim(&self, context: Option<DictationContext>) -> Result<SessionSnapshot> {
-        self.connection
-            .request_typed(&ConsumerRequest::Claim { context })
+        self.claim_with_security(context, None)
+    }
+
+    pub fn claim_with_security(
+        &self,
+        context: Option<DictationContext>,
+        min_security: Option<String>,
+    ) -> Result<SessionSnapshot> {
+        self.connection.request_typed(&ConsumerRequest::Claim {
+            context,
+            min_security,
+        })
     }
 
     pub fn context(&self, session: &str, context: Option<DictationContext>) -> Result<()> {
@@ -519,6 +615,7 @@ pub struct Provider {
     role: ProviderRole,
     protocol_minor: u32,
     features: Vec<String>,
+    security_levels: Vec<String>,
 }
 
 impl Provider {
@@ -613,11 +710,13 @@ impl Provider {
                 reply.major
             )));
         }
+        let security_levels = resolve_hello_security_levels(&connection, reply.security_levels)?;
         Ok(Self {
             connection,
             role,
             protocol_minor: reply.minor,
             features: reply.features,
+            security_levels,
         })
     }
 
@@ -631,6 +730,10 @@ impl Provider {
 
     pub fn features(&self) -> &[String] {
         &self.features
+    }
+
+    pub fn security_levels(&self) -> &[String] {
+        &self.security_levels
     }
 
     pub fn has_feature(&self, feature: &str) -> bool {
@@ -865,6 +968,7 @@ mod tests {
                             major: 0,
                             minor: 1,
                             features: vec![FEATURE_CONTEXT.into(), FEATURE_END_INTENT.into()],
+                            security_levels: None,
                         },
                     )
                     .unwrap(),
@@ -884,11 +988,15 @@ mod tests {
             let cmd = parse_raw_command(&frame).unwrap();
             assert!(matches!(
                 cmd.parse_consumer_request().unwrap(),
-                ConsumerRequest::Start { context: Some(_) }
+                ConsumerRequest::Start {
+                    context: Some(_),
+                    min_security: None,
+                }
             ));
             let snap = SessionSnapshot {
                 session: "s-1".into(),
                 provider: "Mock ASR".into(),
+                security_level: Some(security_levels::ONLINE.into()),
                 features: vec![FEATURE_CONTEXT.into(), FEATURE_END_INTENT.into()],
                 status: SessionStatus::initial_capturing(),
                 latest_transcript: None,
@@ -1047,6 +1155,7 @@ mod tests {
                             major: 0,
                             minor: 1,
                             features: vec![],
+                            security_levels: None,
                         },
                     )
                     .unwrap(),
@@ -1091,6 +1200,7 @@ mod tests {
                                 FEATURE_END_INTENT.into(),
                                 FEATURE_CONTEXT.into(),
                             ],
+                            security_levels: None,
                         },
                     )
                     .unwrap(),
@@ -1305,6 +1415,7 @@ mod tests {
                                 FEATURE_LIVE_TRANSCRIPT_EDIT.into(),
                                 FEATURE_CONTEXT.into(),
                             ],
+                            security_levels: None,
                         },
                     )
                     .unwrap(),
@@ -1385,6 +1496,7 @@ mod tests {
                             major: 0,
                             minor: 1,
                             features: PROCESSING_FEATURES.iter().map(|s| (*s).to_string()).collect(),
+                            security_levels: None,
                         },
                     )
                     .unwrap(),
@@ -1502,5 +1614,305 @@ mod tests {
 
         proc_server.join().unwrap();
         let _ = std::fs::remove_file(&proc_sock);
+    }
+
+    #[test]
+    fn consumer_and_provider_security_level_apis() {
+        let custom_levels = vec![
+            "online".to_string(),
+            "self_hosted".to_string(),
+            "offline".to_string(),
+        ];
+
+        // Consumer with security levels + set_security + start/decline/claim_with_security + Offer.security_level
+        let consumer_sock = temp_sock_path("consumer-security");
+        let _ = std::fs::remove_file(&consumer_sock);
+        let consumer_listener = UnixListener::bind(&consumer_sock).unwrap();
+        let server_levels = custom_levels.clone();
+
+        let consumer_server = std::thread::spawn(move || {
+            let (mut stream, _) = consumer_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            // 1. hello with min_security
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert!(matches!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Hello {
+                    min_security: Some(ref level),
+                    ..
+                } if level == "self_hosted"
+            ));
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![],
+                            security_levels: Some(server_levels),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // 2. set_security(Some("offline"))
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::SetSecurity {
+                    min_security: Some("offline".into()),
+                }
+            );
+            stream
+                .write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap())
+                .unwrap();
+
+            // 3. set_security(None) MUST transmit explicit "min_security": null
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            assert!(
+                std::str::from_utf8(&frame)
+                    .unwrap()
+                    .contains(r#""min_security":null"#)
+            );
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::SetSecurity { min_security: None }
+            );
+            stream
+                .write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap())
+                .unwrap();
+
+            // 4. start_with_security
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Start {
+                    context: None,
+                    min_security: Some("offline".into()),
+                }
+            );
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &SessionSnapshot {
+                            session: "s-sec-1".into(),
+                            provider: "Local ASR".into(),
+                            security_level: Some("offline".into()),
+                            features: vec![],
+                            status: SessionStatus::initial_capturing(),
+                            latest_transcript: None,
+                            last_edit_revision: None,
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // Emit Offer carrying security_level: "online"
+            stream
+                .write_all(
+                    &encode_event(&ConsumerEvent::Offer {
+                        session: "s-sec-2".into(),
+                        provider: "Cloud ASR".into(),
+                        security_level: Some("online".into()),
+                        features: vec![],
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+
+            // 5. decline_with_security
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Decline {
+                    session: "s-sec-2".into(),
+                    min_security: Some("offline".into()),
+                }
+            );
+            stream
+                .write_all(&encode_ok(cmd.id, &EmptyOk {}).unwrap())
+                .unwrap();
+
+            // 6. claim_with_security
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            assert_eq!(
+                cmd.parse_consumer_request().unwrap(),
+                ConsumerRequest::Claim {
+                    context: None,
+                    min_security: Some("self_hosted".into()),
+                }
+            );
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &SessionSnapshot {
+                            session: "s-sec-3".into(),
+                            provider: "Self-Hosted ASR".into(),
+                            security_level: Some("self_hosted".into()),
+                            features: vec![],
+                            status: SessionStatus::initial_capturing(),
+                            latest_transcript: None,
+                            last_edit_revision: None,
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+
+        let consumer = Consumer::connect_path_with_security(
+            ApplicationInfo {
+                id: "org.example.vault".into(),
+                name: "Vault".into(),
+                icon_png: None,
+            },
+            vec![],
+            Some("self_hosted".into()),
+            &consumer_sock,
+        )
+        .unwrap();
+        assert_eq!(consumer.security_levels(), custom_levels.as_slice());
+
+        consumer.set_security(Some("offline".into())).unwrap();
+        consumer.set_security(None).unwrap();
+
+        let snap = consumer
+            .start_with_security(None, Some("offline".into()))
+            .unwrap();
+        assert_eq!(snap.security_level.as_deref(), Some("offline"));
+
+        let offer = consumer.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            offer,
+            ConsumerEvent::Offer {
+                ref session,
+                ref security_level,
+                ..
+            } if session == "s-sec-2" && security_level.as_deref() == Some("online")
+        ));
+
+        consumer
+            .decline_with_security("s-sec-2", Some("offline".into()))
+            .unwrap();
+
+        let claimed = consumer
+            .claim_with_security(None, Some("self_hosted".into()))
+            .unwrap();
+        assert_eq!(claimed.session, "s-sec-3");
+        assert_eq!(claimed.security_level.as_deref(), Some("self_hosted"));
+
+        consumer_server.join().unwrap();
+        let _ = std::fs::remove_file(&consumer_sock);
+
+        // Provider receives security_levels (defaulting when omitted) and StartSession.reason
+        let prov_sock = temp_sock_path("provider-security");
+        let _ = std::fs::remove_file(&prov_sock);
+        let prov_listener = UnixListener::bind(&prov_sock).unwrap();
+
+        let prov_server = std::thread::spawn(move || {
+            let (mut stream, _) = prov_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![],
+                            security_levels: None,
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+
+            stream
+                .write_all(
+                    &encode_event(&ProviderEvent::StartSession {
+                        session: "s-sw-1".into(),
+                        captured: false,
+                        target: None,
+                        context: None,
+                        features: vec![],
+                        reason: Some(start_reasons::SECURITY_SWITCH.into()),
+                    })
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+
+        let provider = Provider::connect_path("Local ASR", vec![], &prov_sock).unwrap();
+        assert_eq!(provider.security_levels(), DEFAULT_SECURITY_LEVELS);
+
+        let ev = provider.next_event(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(
+            ev,
+            ProviderEvent::StartSession {
+                ref session,
+                ref reason,
+                ..
+            } if session == "s-sw-1" && reason.as_deref() == Some(start_reasons::SECURITY_SWITCH)
+        ));
+
+        prov_server.join().unwrap();
+        let _ = std::fs::remove_file(&prov_sock);
+    }
+
+    #[test]
+    fn hello_rejects_invalid_security_levels_from_broker() {
+        let sock = temp_sock_path("bad-sec-levels");
+        let _ = std::fs::remove_file(&sock);
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let frame = read_frame(&mut reader).unwrap().unwrap();
+            let cmd = parse_raw_command(&frame).unwrap();
+            stream
+                .write_all(
+                    &encode_ok(
+                        cmd.id,
+                        &HelloReply {
+                            major: 0,
+                            minor: 1,
+                            features: vec![],
+                            security_levels: Some(vec!["online".into(), "online".into()]),
+                        },
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        });
+
+        let res = Consumer::connect_path(
+            ApplicationInfo {
+                id: "org.example.app".into(),
+                name: "App".into(),
+                icon_png: None,
+            },
+            vec![],
+            &sock,
+        );
+        assert!(matches!(res, Err(Error::InvalidResponse(_))));
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock);
     }
 }

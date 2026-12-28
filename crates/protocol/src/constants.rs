@@ -49,6 +49,12 @@ pub const MAX_CONTEXT_VOCABULARY: usize = 128;
 /// Maximum number of unique entries in a `FeatureList`.
 pub const MAX_FEATURES: usize = 64;
 
+/// Maximum number of unique entries in a `SecurityLevelList` (RFC §5.5).
+pub const MAX_SECURITY_LEVELS: usize = 64;
+
+/// Default Broker-ordered Provider security levels from least to most secure (RFC §5.5).
+pub const DEFAULT_SECURITY_LEVELS: &[&str] = &[security_levels::ONLINE, security_levels::OFFLINE];
+
 /// Maximum UTF-8 octet length of a `NonEmptyIdentifier`.
 pub const MAX_IDENTIFIER_BYTES: usize = 256;
 
@@ -116,6 +122,19 @@ pub const PROCESSING_FEATURES: &[&str] = &[
     FEATURE_CONTEXT,
 ];
 
+/// Default Provider security level identifiers (RFC §5.5).
+pub mod security_levels {
+    pub const ONLINE: &str = "online";
+    pub const OFFLINE: &str = "offline";
+}
+
+/// Standard `StartSession.reason` values (RFC §7.2).
+pub mod start_reasons {
+    pub const CONSUMER_START: &str = "consumer_start";
+    pub const BROKER_TRIGGER: &str = "broker_trigger";
+    pub const SECURITY_SWITCH: &str = "security_switch";
+}
+
 /// Standard `ApiError.code` values (RFC §8.1).
 pub mod error_codes {
     pub const UNSUPPORTED_VERSION: &str = "unsupported_version";
@@ -131,6 +150,7 @@ pub mod error_codes {
     pub const UNSUPPORTED_FEATURE: &str = "unsupported_feature";
     pub const LIMIT_EXCEEDED: &str = "limit_exceeded";
     pub const PROVIDER_UNAVAILABLE: &str = "provider_unavailable";
+    pub const INSUFFICIENT_SECURITY: &str = "insufficient_security";
 }
 
 /// Standard `ended.code` values (RFC §8.2).
@@ -140,6 +160,7 @@ pub mod ended_codes {
     pub const PROVIDER_DISCONNECTED: &str = "provider_disconnected";
     pub const CONSUMER_DISCONNECTED: &str = "consumer_disconnected";
     pub const OFFER_EXPIRED: &str = "offer_expired";
+    pub const INSUFFICIENT_SECURITY: &str = "insufficient_security";
     pub const NO_SPEECH: &str = "no_speech";
     pub const TIMEOUT: &str = "timeout";
     pub const ERROR: &str = "error";

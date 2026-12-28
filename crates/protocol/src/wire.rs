@@ -150,6 +150,7 @@ impl RawCommand {
         if !matches!(
             self.op.as_str(),
             "hello"
+                | "set_security"
                 | "start"
                 | "accept"
                 | "decline"

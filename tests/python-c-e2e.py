@@ -7,10 +7,13 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 from dictation_api import (
     CORE_FEATURES,
+    Consumer,
+    DEFAULT_SECURITY_LEVELS,
     DictationBrokerError,
     PROCESSING_FEATURES,
     PROTOCOL_MINOR,
@@ -129,6 +132,9 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
     connection = None
     c_processor = None
     provider = None
+    offline_provider = None
+    py_consumer = None
+    sec_consumer = None
     py_processor = None
     try:
         endpoint = Path(home) / "endpoint.json"
@@ -172,6 +178,9 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
         provider = Provider("Python provider", str(endpoint), features=list(CORE_FEATURES))
         assert provider.role == "capture", provider.role
         assert provider.protocol_minor == PROTOCOL_MINOR
+        assert provider.security_levels == DEFAULT_SECURITY_LEVELS == ("online", "offline"), (
+            provider.security_levels
+        )
         assert provider.has_feature("visualization")
         assert provider.has_feature("live_transcript_edit")
         assert provider.has_feature("context")
@@ -190,6 +199,7 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
             offer = c_event(connection)
             assert offer["event"] == "offer", offer
             assert offer["session"] == session, offer
+            assert offer["security_level"] == "online", offer
 
             structured_context = {
                 "field_kind": "comment",
@@ -217,6 +227,7 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
                 context=structured_context,
             )
             assert snap["session"] == session, snap
+            assert snap["security_level"] == "online", snap
             assert snap["status"]["phase"] == "capturing", snap
 
             target_ev = provider.next_event(3000)
@@ -281,6 +292,9 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
                 features=list(PROCESSING_FEATURES),
             )
             assert py_processor.role == "processor", py_processor.role
+            assert py_processor.security_levels == DEFAULT_SECURITY_LEVELS, (
+                py_processor.security_levels
+            )
             for feat in PROCESSING_FEATURES:
                 assert py_processor.has_feature(feat), feat
             assert not py_processor.has_feature("visualization")
@@ -357,6 +371,186 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
             c_request(connection, op="ack", session=session3, applied=True)
             fin3 = provider.next_event(3000)
             assert fin3["event"] == "finished" and fin3["applied"] is True, fin3
+
+            lib.dictation_close(c_processor)
+            c_processor = None
+            lib.dictation_close(connection)
+            connection = None
+
+            # Verify Broker-managed Provider security levels, proactive begin rejection +
+            # automatic security_switch, and reactive decline(min_security="offline") + switch.
+            send_control(
+                control_sock,
+                {
+                    "op": "set_provider_security",
+                    "provider": "Python provider",
+                    "security": "online",
+                },
+            )
+            send_control(
+                control_sock,
+                {
+                    "op": "set_provider_security",
+                    "provider": "Python offline provider",
+                    "security": "offline",
+                },
+            )
+
+            offline_provider = Provider(
+                "Python offline provider",
+                str(endpoint),
+                features=list(CORE_FEATURES),
+            )
+            assert offline_provider.security_levels == DEFAULT_SECURITY_LEVELS, (
+                offline_provider.security_levels
+            )
+
+            py_consumer = Consumer(
+                {"id": "py-consumer", "name": "Python consumer"},
+                str(endpoint),
+                features=list(CORE_FEATURES),
+            )
+            assert py_consumer.security_levels == DEFAULT_SECURITY_LEVELS == ("online", "offline"), (
+                py_consumer.security_levels
+            )
+
+            send_control(control_sock, {"op": "focus", "pid": os.getpid(), "app": None})
+
+            # 1. Proactive begin rejection (insufficient_security) + automatic security_switch
+            # on offline provider after py_consumer.set_security("offline").
+            py_consumer.set_security("offline")
+            try:
+                provider.begin()
+                raise AssertionError("expected insufficient_security on online begin")
+            except DictationBrokerError as err:
+                assert err.code == "insufficient_security", err.code
+
+            sw1 = offline_provider.next_event(3000)
+            assert sw1["event"] == "start_session", sw1
+            assert sw1["captured"] is False, sw1
+            assert sw1["reason"] == "security_switch", sw1
+            assert sw1["features"] == [], sw1
+            offline_provider.start_result(sw1["session"], True)
+
+            offer_sw1 = py_consumer.next_event(3000)
+            assert offer_sw1["event"] == "offer", offer_sw1
+            assert offer_sw1["session"] == sw1["session"], offer_sw1
+            assert offer_sw1["provider"] == "Python offline provider", offer_sw1
+            assert offer_sw1["security_level"] == "offline", offer_sw1
+
+            snap_sw1 = py_consumer.accept(sw1["session"])
+            assert snap_sw1["session"] == sw1["session"], snap_sw1
+            assert snap_sw1["provider"] == "Python offline provider", snap_sw1
+            assert snap_sw1["security_level"] == "offline", snap_sw1
+
+            target_sw1 = offline_provider.next_event(3000)
+            assert target_sw1["event"] == "target_updated" and target_sw1["captured"] is True, (
+                target_sw1
+            )
+            offline_provider.complete(
+                sw1["session"], {"text": "py offline proactive", "submit": False}
+            )
+            tx_sw1 = py_consumer.next_event(3000)
+            assert tx_sw1["event"] == "transcript", tx_sw1
+            assert tx_sw1["transcript"] == {
+                "text": "py offline proactive",
+                "submit": False,
+            }, tx_sw1
+            py_consumer.ack(sw1["session"], True)
+            fin_sw1 = offline_provider.next_event(3000)
+            assert fin_sw1["event"] == "finished" and fin_sw1["applied"] is True, fin_sw1
+
+            # Clear standing security level so online begin succeeds again.
+            py_consumer.set_security(None)
+
+            # 2. Reactive decline(session, min_security="offline") aborts online provider
+            # with ended(code="insufficient_security") and switches to offline provider.
+            session_online = provider.begin()
+            offer_online = py_consumer.next_event(3000)
+            assert offer_online["event"] == "offer", offer_online
+            assert offer_online["session"] == session_online, offer_online
+            assert offer_online["provider"] == "Python provider", offer_online
+            assert offer_online["security_level"] == "online", offer_online
+
+            py_consumer.decline(session_online, min_security="offline")
+
+            ended_online = provider.next_event(3000)
+            assert ended_online["event"] == "ended", ended_online
+            assert ended_online["session"] == session_online, ended_online
+            assert ended_online["code"] == "insufficient_security", ended_online
+
+            sw2 = offline_provider.next_event(3000)
+            assert sw2["event"] == "start_session", sw2
+            assert sw2["captured"] is False, sw2
+            assert sw2["reason"] == "security_switch", sw2
+            assert sw2["features"] == [], sw2
+            assert sw2["session"] != session_online, sw2
+            offline_provider.start_result(sw2["session"], True)
+
+            offer_sw2 = py_consumer.next_event(3000)
+            assert offer_sw2["event"] == "offer", offer_sw2
+            assert offer_sw2["session"] == sw2["session"], offer_sw2
+            assert offer_sw2["provider"] == "Python offline provider", offer_sw2
+            assert offer_sw2["security_level"] == "offline", offer_sw2
+
+            snap_sw2 = py_consumer.accept(sw2["session"])
+            assert snap_sw2["session"] == sw2["session"], snap_sw2
+            assert snap_sw2["provider"] == "Python offline provider", snap_sw2
+            assert snap_sw2["security_level"] == "offline", snap_sw2
+
+            target_sw2 = offline_provider.next_event(3000)
+            assert target_sw2["event"] == "target_updated" and target_sw2["captured"] is True, (
+                target_sw2
+            )
+            offline_provider.complete(
+                sw2["session"], {"text": "py offline reactive", "submit": False}
+            )
+            tx_sw2 = py_consumer.next_event(3000)
+            assert tx_sw2["event"] == "transcript", tx_sw2
+            assert tx_sw2["transcript"] == {
+                "text": "py offline reactive",
+                "submit": False,
+            }, tx_sw2
+            py_consumer.ack(sw2["session"], True)
+            fin_sw2 = offline_provider.next_event(3000)
+            assert fin_sw2["event"] == "finished" and fin_sw2["applied"] is True, fin_sw2
+
+            # 3. Consumer.start(min_security="offline") and Consumer.connect(min_security="offline").
+            start_errors = []
+
+            def accept_offline_start():
+                try:
+                    ev = offline_provider.next_event(3000)
+                    assert ev["event"] == "start_session", ev
+                    assert ev["captured"] is True, ev
+                    assert ev["reason"] == "consumer_start", ev
+                    offline_provider.start_result(ev["session"], True)
+                except Exception as exc:
+                    start_errors.append(exc)
+
+            start_thread = threading.Thread(target=accept_offline_start)
+            start_thread.start()
+            snap_sw3 = py_consumer.start(min_security="offline")
+            start_thread.join(timeout=5)
+            assert not start_errors, start_errors[0]
+            assert snap_sw3["provider"] == "Python offline provider", snap_sw3
+            assert snap_sw3["security_level"] == "offline", snap_sw3
+            py_consumer.cancel(snap_sw3["session"], code="user_cancelled")
+            end_sw3 = offline_provider.next_event(3000)
+            assert end_sw3["event"] == "ended" and end_sw3["code"] == "user_cancelled", end_sw3
+
+            sec_consumer = Consumer.connect(
+                {"id": "py-sec-consumer", "name": "Python secure consumer"},
+                str(endpoint),
+                min_security="offline",
+            )
+            assert sec_consumer.security_levels == DEFAULT_SECURITY_LEVELS, (
+                sec_consumer.security_levels
+            )
+            sec_consumer.close()
+            sec_consumer = None
+
+            send_control(control_sock, {"op": "policy_reset"})
         else:
             session = provider.begin()
             target_ev = provider.next_event(3000)
@@ -370,6 +564,17 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
                 features=list(PROCESSING_FEATURES),
             )
             assert py_processor.role == "processor", py_processor.role
+            assert py_processor.security_levels == DEFAULT_SECURITY_LEVELS, (
+                py_processor.security_levels
+            )
+            py_consumer = Consumer.connect(
+                {"id": "py-consumer", "name": "Python consumer"},
+                str(endpoint),
+                features=list(CORE_FEATURES),
+            )
+            assert py_consumer.security_levels == DEFAULT_SECURITY_LEVELS, (
+                py_consumer.security_levels
+            )
             c_processor = call(
                 lib.dictation_processor_connect,
                 b"C processor",
@@ -379,6 +584,12 @@ with tempfile.TemporaryDirectory(prefix="dictation-python-c-") as home:
 
         print("Python/PyO3 and C/cbindgen DDP 0.1 socket E2E passed")
     finally:
+        if sec_consumer:
+            sec_consumer.close()
+        if py_consumer:
+            py_consumer.close()
+        if offline_provider:
+            offline_provider.close()
         if py_processor:
             py_processor.close()
         if provider:
