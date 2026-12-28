@@ -67,9 +67,9 @@ The Broker may run as a standalone per-user daemon or be embedded inside a displ
 - How the Broker observes desktop focus and groups OS processes into Application Instances.
 - How the OS or compositor grants microphone access or global hotkeys to a Provider.
 - How the desktop environment renders system-level dictation indicators.
-- Which operations (`start`, `begin`, `query_active`, `claim`) local policy permits per peer, how the Broker selects capture Providers and chains zero or more post-processing Providers, and local caps on concurrent sessions.
+- Which operations (`start`, `begin`, `query_active`, `claim`) local policy permits per peer, the ordered list of Provider security levels and how each Provider is classified (Section 5.5), how the Broker selects capture Providers and chains zero or more post-processing Providers, and local caps on concurrent sessions.
 
-A stricter Broker (such as a compositor) enforces policy through standard wire mechanisms: rejecting disallowed operations with `not_authorized`, declining optional features such as `"context"` during `hello`, omitting optional `target` metadata from Provider events, or directly replying `{ "accepted": false, "code": "policy" }` to Consumer `end`.
+A stricter Broker (such as a compositor) enforces policy through standard wire mechanisms: rejecting disallowed operations with `not_authorized`, classifying Providers on an ordered security scale and enforcing Consumer security floors (`insufficient_security`), declining optional features such as `"context"` during `hello`, omitting optional `target` metadata from Provider events, or directly replying `{ "accepted": false, "code": "policy" }` to Consumer `end`.
 
 ---
 
@@ -235,7 +235,7 @@ Before applying the 0.1 schema to an initial `hello`, the Broker MUST inspect `h
 Within `major == 0`, all implementations MUST follow four rules:
 
 1. **Ignore unknown object properties:** Decoders MUST ignore unrecognized properties on every JSON object. Optional properties added in `0.x` MUST have deterministic defaults when omitted.
-2. **Open enumerations:** `StatusState`, `SessionStatus.code`, `DictationContext.field_kind`, `DictationContext.language`, `ContextItem.kind`, `EndReply.code`, `EndedEvent.code`, `DisconnectedEvent.code`, and `ApiError.code` are open `OpenCode` strings. Decoders MUST NOT reject unknown values: treat unknown `DictationContext.field_kind` as generic plain text, ignore unknown `DictationContext.language`, treat unknown `ContextItem.kind` as generic reference text (`"reference"`), treat unknown `EndReply.code` as rejection, treat unknown `StatusState` or `SessionStatus.code` generically while preserving `phase` and `stalled`, treat unknown `EndedEvent.code` as session termination (discarding previews), and treat unknown `ApiError.code` as command failure without disconnecting.
+2. **Open enumerations:** `StatusState`, `SessionStatus.code`, `DictationContext.field_kind`, `DictationContext.language`, `ContextItem.kind`, `StartSession.reason`, `EndReply.code`, `EndedEvent.code`, `DisconnectedEvent.code`, and `ApiError.code` are open `OpenCode` strings. Decoders MUST NOT reject unknown values: treat unknown `DictationContext.field_kind` as generic plain text, ignore unknown `DictationContext.language`, treat unknown `ContextItem.kind` as generic reference text (`"reference"`), ignore unknown `StartSession.reason`, treat unknown `EndReply.code` as rejection, treat unknown `StatusState` or `SessionStatus.code` generically while preserving `phase` and `stalled`, treat unknown `EndedEvent.code` as session termination (discarding previews), and treat unknown `ApiError.code` as command failure without disconnecting. Security levels (`security_levels`, `security_level`, `min_security`) are Broker-defined `OpenCode` values whose ordering is announced in `HelloReply.security_levels` (Section 5.5); Consumers MUST NOT guess unknown levels, and the Broker MUST fail closed (`invalid_argument`) on any `min_security` not in `security_levels`.
 3. **Unknown operations:** After `hello`, an unrecognized `op` MUST fail with `ApiError(code: "unsupported_operation")` while leaving the connection open.
 4. **Capability-gated events:** The Broker MUST NOT emit events gated by unnegotiated features or extensions; as defense in depth, peers SHOULD ignore unrecognized `event` names.
 
@@ -287,6 +287,7 @@ For each non-terminal session, the Broker maintains:
 | `latest_context` | `DictationContext \| null` | Most recent valid Consumer-supplied context snapshot (stored whenever `consumer_features` includes `"context"`, so downstream `"processor"` stages receive it even if `capture_provider` did not negotiate `"context"`) |
 | `pending_end` | `{ consumer_cmd_id, request_id, deadline } \| null` | Unresolved Consumer `end` command, if any |
 | `last_request_id` | Integer (`0..=2^53-1`) | Highest `request_id` issued for `end_requested` (initially `0`) |
+| `min_security` | `OpenCode \| null` | Effective minimum security level required for this session (gating Provider selection and downstream `"processor"` stages; Section 5.5) |
 
 ### 5.2. State machine and disconnect matrix
 
@@ -553,18 +554,33 @@ Optional streams are checked against the sender's negotiated `hello` features an
 - **Provider to Consumer (`visualization`, `live_transcript`):** Accepted in any valid session phase whenever permitted by the active stage's `provider_features`; valid `live_transcript` commands always update `latest_transcript` (and `last_revision`), and events are forwarded only when `target != null` and the feature is also in `consumer_features`.
 - **Consumer to Provider (`context`, `live_transcript_edit`):** Non-null `context` on `start`, `accept`, or `claim`, and any `context` command, require `"context"` in `consumer_features` (`unsupported_feature` otherwise); `live_transcript_edit` requires `"live_transcript_edit"` in `consumer_features` (`unsupported_feature` otherwise). The Broker validates and stores `latest_context` and `latest_live_edit` on the session (even if the capture Provider did not negotiate the feature), forwards live commands to `active_stage` whenever that feature is in `active_stage`'s `provider_features`, and includes them on `process_session` for downstream `"processor"` stages that negotiated them.
 
+### 5.5. Provider security levels and automatic switching
+
+The Broker owns an ordered list of security levels `security_levels` (`1..=64` unique `OpenCode` values, ordered from **least secure** at index `0` to **most secure** at index `N - 1`). Deployments MAY configure arbitrary granularity (for example, `["online", "self_hosted", "offline", "hardware_isolated"]`). The default ordered list is `["online", "offline"]`.
+
+The Broker announces `security_levels` in `HelloReply` and classifies every connected Provider (`capture` and `processor`) to a level in `security_levels` via local Broker policy (for example, matching Provider `name`, `role`, and kernel-verified executable identity). Providers MUST NOT self-declare their security level; unclassified Providers fail safe to `security_levels[0]` (the least secure level).
+
+A level `A` satisfies a minimum requirement `B` iff `index(A) >= index(B)` in `security_levels`. Any Consumer-supplied non-null `min_security` not present in `security_levels` MUST fail closed with `ApiError(code: "invalid_argument")`.
+
+- **Focused-application security floor:** While an Application Instance holds OS focus, its effective `min_security` is the highest-ranked `min_security` among Broker local app policy for that instance and the standing `min_security` of connected Consumers in that instance. Unfocused Consumers' `min_security` MUST NOT affect other applications.
+- **Proactive rejection and automatic switch on `begin`:** If a Capture Provider `P_insec` calls `begin` while the focused Application Instance's effective `min_security` is `M` and `index(P_insec.security_level) < index(M)`, the Broker MUST reject `begin` with `ApiError(code: "insufficient_security")` without creating an insecure session. If another connected Capture Provider `P_sec` permitted by local policy satisfies `index(P_sec.security_level) >= index(M)`, the Broker automatically initiates a replacement session on `P_sec` via `start_session(captured: false, features: [], reason: "security_switch")` with `session.min_security = M`. When `P_sec` replies `start_result(accepted: true)`, the Broker enters `Capturing` and offers that session to the focused Application Instance.
+- **Reactive rejection and automatic switch on `decline`:** Every `offer` and `SessionSnapshot` includes the Broker-verified `security_level` of the session's Capture Provider. An offered Consumer MAY call `decline { session, min_security }` with a level `M` strictly above the offering Provider's level. The Broker aborts the insecure session fail-closed (emitting `ended(code: "insufficient_security")` to `P_insec` in `Capturing`/`Processing`, or `finished(applied: false)` in `Delivering`, never falling back to uncaptured) and, if the declining Consumer's Application Instance still holds OS focus, automatically initiates a replacement session on a qualifying Capture Provider `P_sec` via `start_session(captured: false, features: [], reason: "security_switch")`.
+- **Processor stage gating:** Whenever `session.min_security` is `M`, the Broker MUST skip any `"processor"` Provider with `index(processor.security_level) < index(M)` so confidential transcripts are never forwarded to lower-security post-processors.
+- **User warning cues:** Audio warning cues and visual notifications are outside the Broker's scope; Providers receiving `insufficient_security` or `start_session(reason: "security_switch")` SHOULD alert the user (for example, by playing a distinct warning sound).
+
 ---
 
 ## 6. Consumer protocol
 
 Consumers connect to the Consumer endpoint and conform to [`schema/ddp-consumer.schema.json`](./schema/ddp-consumer.schema.json). All session-scoped commands fail with `unknown_session` if `session` does not exist or is not owned by the caller (or, for `accept`/`decline`, not in `pending_offers`).
 
-### 6.1. Handshake (`hello`)
+### 6.1. Handshake (`hello`) and standing security (`set_security`)
 
 First command on every Consumer connection (Section 4.1).
 
-- **Request:** `hello { major: 0, minor: UInt32, application: ApplicationInfo, features?: FeatureList }` (`features` defaults to `[]` when omitted; `null` fails with `invalid_argument`).
-- **Reply (`HelloReply`):** `{ major: 0, minor: effective_minor, features: consumer_features }`
+- **Request:** `hello { major: 0, minor: UInt32, application: ApplicationInfo, features?: FeatureList, min_security?: OpenCode|null }` (`features` defaults to `[]` when omitted; `null` fails with `invalid_argument`; non-null `min_security` must exist in `security_levels`, else `invalid_argument`).
+- **Reply (`HelloReply`):** `{ major: 0, minor: effective_minor, features: consumer_features, security_levels: [...] }`
+- **`set_security { min_security }`:** Valid after `hello`. Atomically replaces (`OpenCode` in `security_levels`) or clears (`null`) this connection's standing `min_security` and replies `{}` (`EmptyOk`). Updates the focused-instance security floor immediately for future `begin`, `start`, `query_active`, and `claim` checks, and raises `session.min_security` (never lowers it) for subsequent `"processor"` stage selection on any session currently owned by this connection.
 
 ```json
 {
@@ -573,36 +589,39 @@ First command on every Consumer connection (Section 4.1).
   "major": 0,
   "minor": 1,
   "application": { "id": "org.example.editor", "name": "Example Editor" },
-  "features": ["visualization", "live_transcript", "end_intent", "context"]
+  "features": ["visualization", "live_transcript", "end_intent", "context"],
+  "min_security": "offline"
 }
 ```
 
 ```json
-{ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["visualization", "live_transcript", "end_intent", "context"] } }
+{ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["visualization", "live_transcript", "end_intent", "context"], "security_levels": ["online", "offline"] } }
 ```
 
 ### 6.2. Starting a dictation (`start`) and handling offers (`offer`, `accept`, `decline`)
 
 #### `start`
 
-Expresses explicit user intent to start a new dictation targeting this focused Consumer (for example, an app-local hotkey). Request: `{ "op": "start", "context"?: DictationContext|null }`.
+Expresses explicit user intent to start a new dictation targeting this focused Consumer (for example, an app-local hotkey). Request: `{ "op": "start", "context"?: DictationContext|null, "min_security"?: OpenCode|null }`.
 
 The Broker checks in order (post-`hello` structural and bounds validation returning `invalid_argument` MAY run first):
 1. Local policy permits `start` (`not_authorized`).
 2. Caller's Application Instance currently holds OS focus (`not_focused`, checked before session state).
-3. If `context` is non-null, `"context"` is in `consumer_features` (`unsupported_feature`) and valid (`invalid_argument`).
+3. If `context` is non-null, `"context"` is in `consumer_features` (`unsupported_feature`) and valid (`invalid_argument`); if `min_security` is non-null, it exists in `security_levels` (`invalid_argument`).
 4. Local rate and concurrent-session limits (`limit_exceeded`).
 5. No session is in `Starting` or `Capturing`: if another Application Instance owns one or it is uncaptured, reject with `other_dictation_active` (never transferring it); if caller's own Application Instance owns one, reject with `invalid_state`. Earlier sessions in `Processing` or `Delivering` do NOT block `start`.
-6. A Provider is connected (`provider_unavailable`).
+6. A Capture Provider is connected (`provider_unavailable`), and at least one connected Capture Provider satisfies effective `min_security = max(focused_instance_min_security, request.min_security)` (else `insufficient_security`).
 
-Once checks pass, target retention applies even if focus shifts while waiting. The Broker enters `Starting` (`START_TIMEOUT = 5 s`) and sends `start_session(captured: true)` to the selected Provider (including `context` only when non-null and `"context"` is in `provider_features ∩ consumer_features`). On `start_result(accepted: true)`, the Broker enters `Capturing` and replies `SessionSnapshot`. If the Provider rejects, disconnects, or times out (`ended(code: "timeout")` sent to Provider), the Broker terminates the session and replies `provider_unavailable`.
+Once checks pass, target retention applies even if focus shifts while waiting. The Broker enters `Starting` (`START_TIMEOUT = 5 s`) with `session.min_security` set to the effective requirement and sends `start_session(captured: true, reason: "consumer_start")` to the selected Capture Provider (including `context` only when non-null and `"context"` is in `provider_features ∩ consumer_features`). On `start_result(accepted: true)`, the Broker enters `Capturing` and replies `SessionSnapshot`. If the Provider rejects, disconnects, or times out (`ended(code: "timeout")` sent to Provider), the Broker terminates the session and replies `provider_unavailable`.
 
 #### `offer`, `accept`, and `decline`
 
-When a Provider calls `begin` (or a Broker-triggered `start_session` confirms) while a Consumer Application Instance holds focus, the Broker issues `offer` once at session start (never re-issued on later focus changes). Each `offer` carries `features = provider_features ∩ consumer_features` for that offered connection. If multiple connections belong to that Application Instance and the focused surface does not identify one, the Broker MAY fan out `offer` to all connections in that instance. Focus was verified at session start; subsequent focus changes do NOT expire `offer`.
+When a Provider calls `begin` (or a Broker-triggered `start_session` confirms) while a Consumer Application Instance holds focus, the Broker issues `offer` once at session start (never re-issued on later focus changes). Each `offer` carries `security_level` (the Broker-verified level of the Capture Provider) and `features = provider_features ∩ consumer_features` for that offered connection. If multiple connections belong to that Application Instance and the focused surface does not identify one, the Broker MAY fan out `offer` to all connections in that instance. Focus was verified at session start; subsequent focus changes do NOT expire `offer`.
 
 - **`accept { session, context? }`:** Before calling `accept`, the Consumer MUST bind its local insertion target. Valid while caller is in `pending_offers` (else `unknown_session`, or `invalid_state` if caller already owns `session`). Non-null `context` requires `"context"` in `consumer_features` (`unsupported_feature`) and valid bounds (`invalid_argument`). Sets `target = caller`, emits `ended(code: "offer_expired")` to sibling pending connections, clears `pending_offers`, emits `target_updated(captured: true)` to Provider (including `context` only when non-null, `"context"` is active, and `phase != Delivering`), and replies `SessionSnapshot`. If `complete` already buffered `pending_transcript` (in `Delivering`), the Broker omits `context` from `target_updated`, immediately enqueues `transcript` after the reply, and arms `DELIVERY_TIMEOUT` (`10 s`).
-- **`decline { session }`:** Valid while caller is in `pending_offers` (else `unknown_session`, or `invalid_state` if caller already owns `session`). Replies `{}` (`EmptyOk`). Removes caller from `pending_offers`; if `pending_offers` becomes empty, emits `target_updated(captured: false, features: [])` (or terminates with `finished(applied: false)` if already in `Delivering`).
+- **`decline { session, min_security? }`:** Valid while caller is in `pending_offers` (else `unknown_session`, or `invalid_state` if caller already owns `session`).
+  - When `min_security` is omitted or `null`: replies `{}` (`EmptyOk`), removes caller from `pending_offers`, and if `pending_offers` becomes empty emits `target_updated(captured: false, features: [])` (or terminates with `finished(applied: false)` if already in `Delivering`).
+  - When `min_security` is non-null: `min_security` MUST exist in `security_levels` and have strictly higher rank than the session's Capture Provider (else `invalid_argument`). Replies `{}` (`EmptyOk`), aborts the insecure session fail-closed (emitting `ended(code: "insufficient_security")` to the Provider in `Capturing`/`Processing` or `finished(applied: false)` in `Delivering`, and `ended(code: "offer_expired")` to sibling `pending_offers`), and if the caller's Application Instance still holds OS focus automatically switches to a qualifying Capture Provider via `start_session(captured: false, features: [], reason: "security_switch")` (Section 5.5).
 - **Offer timeout:** If `OFFER_TIMEOUT` (`5 s`) elapses before any connection accepts, the Broker emits `ended(code: "offer_expired")` to all remaining `pending_offers`, clears `pending_offers`, and emits `target_updated(captured: false, features: [])` (or terminates with `finished(applied: false)` if already in `Delivering`).
 
 ### 6.3. Focus-gated discovery and transfer (`query_active`, `active_cleared`, `claim`)
@@ -616,7 +635,7 @@ Per genuine focus acquisition of an Application Instance (not reset by switching
 
 #### `query_active`
 
-Request: `{ "op": "query_active" }`. Checks policy (`not_authorized`), OS focus (`not_focused`, budget untouched), and unused budget within `FOCUS_QUERY_WINDOW` (`query_unavailable`). Marks the query budget spent unconditionally. If an external capturing session exists, registers a one-shot `active_cleared` notice for this connection and replies `{ "active": true }`; otherwise replies `{ "active": false }`.
+Request: `{ "op": "query_active" }`. Checks policy (`not_authorized`), OS focus (`not_focused`, budget untouched), and unused budget within `FOCUS_QUERY_WINDOW` (`query_unavailable`). Marks the query budget spent unconditionally. If an external capturing session exists AND its Capture Provider satisfies the caller's standing `min_security`, registers a one-shot `active_cleared` notice for this connection and replies `{ "active": true }`; otherwise replies `{ "active": false }`.
 
 #### `active_cleared`
 
@@ -626,7 +645,7 @@ Parameterless event `{ "event": "active_cleared" }` emitted once if a session pr
 
 Moves the external capturing session into this Consumer upon explicit user action (either after `query_active` returned `true`, or after `start` returned `other_dictation_active`). Before sending `claim`, the Consumer MUST capture its local insertion target.
 
-Request: `{ "op": "claim", "context"?: DictationContext|null }`. Before inspecting session state or spending the failed-`claim` probe budget, the Broker checks policy (`not_authorized`), OS focus (`not_focused`), and non-null `context` feature and bounds (`unsupported_feature` / `invalid_argument`; structural validation MAY run first after `hello`), then checks the unused failed-`claim` probe (`claim_unavailable`). If no external capturing session exists, the Broker marks the failed-`claim` probe spent and rejects with `claim_unavailable`. Otherwise it atomically rejects any `pending_end` on the prior owner with `ApiError(invalid_state)`, drops any undelivered `context` or `live_transcript_edit` event for the session from the prior owner, clears `latest_live_edit` (preserving monotonic `last_edit_revision`), sets `target = caller`, and emits `ended(code: "transferred")` to the prior owner without identifying the caller. It then emits `target_updated(captured: true)` to the Provider (including caller's `context` only when non-null and `"context"` is active, or omitting/`null` so the Provider clears prior context) and replies `SessionSnapshot`.
+Request: `{ "op": "claim", "context"?: DictationContext|null, "min_security"?: OpenCode|null }`. Before inspecting session state or spending the failed-`claim` probe budget, the Broker checks policy (`not_authorized`), OS focus (`not_focused`), non-null `context` feature and bounds (`unsupported_feature` / `invalid_argument`), and non-null `min_security` membership in `security_levels` (`invalid_argument`; structural validation MAY run first after `hello`), then checks the unused failed-`claim` probe (`claim_unavailable`). If no external capturing session exists, the Broker marks the failed-`claim` probe spent and rejects with `claim_unavailable`. If an external capturing session exists but its Capture Provider does not satisfy `max(caller_standing_min_security, request.min_security)`, the Broker marks the failed-`claim` probe spent and rejects with `insufficient_security`. Otherwise it raises `session.min_security` to at least that requirement, atomically rejects any `pending_end` on the prior owner with `ApiError(invalid_state)`, drops any undelivered `context` or `live_transcript_edit` event for the session from the prior owner, clears `latest_live_edit` (preserving monotonic `last_edit_revision`), sets `target = caller`, and emits `ended(code: "transferred")` to the prior owner without identifying the caller. It then emits `target_updated(captured: true)` to the Provider (including caller's `context` only when non-null and `"context"` is active, or omitting/`null` so the Provider clears prior context) and replies `SessionSnapshot`.
 
 ### 6.4. Session control (`context`, `live_transcript_edit`, `end`, `ack`, `cancel`) and `SessionSnapshot`
 
@@ -651,7 +670,7 @@ Request: `{ "op": "claim", "context"?: DictationContext|null }`. Before inspecti
 
 #### `SessionSnapshot` (returned by `start`, `accept`, and `claim`)
 
-Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` (`FeatureList`, equal to `capture_provider_features ∩ consumer_features`), `status` (`SessionStatus`, with `phase: "processing"` if `complete` already buffered during `pending_offers`), optional `latest_transcript` (`LiveTranscript|null`, included only when `"live_transcript"` is active), and optional `last_edit_revision` (`NonNegativeSafeInt`, included when `> 0` or `"live_transcript_edit"` is in `consumer_features` so a claiming Consumer begins `edit_revision` strictly above `last_edit_revision`).
+Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), optional `security_level` (`OpenCode`, Broker-verified security level of the Capture Provider), `features` (`FeatureList`, equal to `capture_provider_features ∩ consumer_features`), `status` (`SessionStatus`, with `phase: "processing"` if `complete` already buffered during `pending_offers`), optional `latest_transcript` (`LiveTranscript|null`, included only when `"live_transcript"` is active), and optional `last_edit_revision` (`NonNegativeSafeInt`, included when `> 0` or `"live_transcript_edit"` is in `consumer_features` so a claiming Consumer begins `edit_revision` strictly above `last_edit_revision`).
 
 ```json
 {
@@ -659,6 +678,7 @@ Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` 
   "ok": {
     "session": "s-42",
     "provider": "Local ASR",
+    "security_level": "offline",
     "features": ["visualization", "live_transcript", "context"],
     "status": { "phase": "capturing", "state": "ok", "stalled": false },
     "latest_transcript": { "revision": 2, "stable": "Hello ", "tentative": "world" }
@@ -670,7 +690,7 @@ Contains `session` (`SessionId`), `provider` (`NonEmptyIdentifier`), `features` 
 
 | `event` | Properties | Meaning |
 |---|---|---|
-| `offer` | `session`, `provider`, `features` | Initial session offer to focused Application Instance (Section 6.2) |
+| `offer` | `session`, `provider`, `security_level?`, `features` | Initial session offer to focused Application Instance (Section 6.2) |
 | `visualization` | `session`, `frame` (`VisualizationFrame`) | Coarse display animation frame (Section 5.4.1) |
 | `live_transcript` | `session`, `transcript` (`LiveTranscript`) | Non-authoritative partial preview (Section 5.4.2) |
 | `status` | `session`, `status` (`SessionStatus`) | Operational status or stall update (Section 5.4.3) |
@@ -702,13 +722,13 @@ Capture-only (`role: "capture"`). Calling `begin` from a `"processor"` connectio
 
 #### `begin`
 
-Initiates a capturing session from a Capture Provider trigger. Request: `{ "op": "begin" }`. Fails with `not_authorized` if disallowed by Broker policy, `limit_exceeded` if concurrent-session limits are reached, `invalid_state` if this Provider is a `"processor"` or already owns a session in `Starting`/`Capturing`, or `other_dictation_active` if another Provider owns one. Earlier `Processing`/`Delivering` sessions do NOT block `begin`.
+Initiates a capturing session from a Capture Provider trigger. Request: `{ "op": "begin" }`. Fails with `not_authorized` if disallowed by Broker policy, `limit_exceeded` if concurrent-session limits are reached, `invalid_state` if this Provider is a `"processor"` or already owns a session in `Starting`/`Capturing`, `other_dictation_active` if another Provider owns one, or `insufficient_security` if the focused Application Instance requires a higher security level than this Provider's Broker-assigned `security_level` (in which case the Broker automatically switches to a qualifying Capture Provider if one is connected; Section 5.5). Earlier `Processing`/`Delivering` sessions do NOT block `begin`.
 
 On success, creates the session in `Capturing`, replies `{ "session": SessionId }`, and either issues `offer` to the focused Consumer Application Instance or immediately emits `target_updated(captured: false, features: [])`.
 
 #### `start_session` and `start_result`
 
-When a Consumer calls `start`, or an external Broker trigger initiates dictation, the Broker selects a `"capture"` Provider and emits `start_session { session, captured, target?, context?, features }` (`target` and `context` omitted or `null` and `features: []` when `captured: false`; `target` omitted under privacy policy; `context` included only when supplied and `"context"` is active).
+When a Consumer calls `start`, an external Broker trigger initiates dictation, or an insecure Provider is automatically switched over (Section 5.5), the Broker selects a qualifying `"capture"` Provider and emits `start_session { session, captured, target?, context?, features, reason? }` (`target` and `context` omitted or `null` and `features: []` when `captured: false`; `target` omitted under privacy policy; `context` included only when supplied and `"context"` is active; standard `reason` values are `"consumer_start"`, `"broker_trigger"`, and `"security_switch"`).
 
 The Capture Provider MUST answer within `START_TIMEOUT` (`5 s`) via `start_result { session, accepted, message? }` (`message` ignored when `accepted: true`), replying `{}`. Fails with `invalid_state` outside `Starting`. On a Broker-triggered session (`captured: false`), `start_result(accepted: true)` enters `Capturing` and issues `offer` or `target_updated(captured: false, features: [])` identically to `begin`.
 
@@ -784,7 +804,7 @@ When dispatching a stage to a `"processor"`, the Broker emits:
 
 | `event` | Role | Properties | Meaning |
 |---|---|---|---|
-| `start_session` | `capture` | `session`, `captured`, `target?`, `context?`, `features` | Broker instruction to start capture; answer with `start_result` (Section 7.2) |
+| `start_session` | `capture` | `session`, `captured`, `target?`, `context?`, `features`, `reason?` | Broker instruction to start capture; answer with `start_result` (Section 7.2) |
 | `process_session` | `processor` | `session`, `transcript`, `last_revision`, `captured`, `target?`, `context?`, `latest_edit?`, `features` | Broker dispatch of completed transcript for post-processing (Section 7.5) |
 | `target_updated` | both | `session`, `captured`, `target?`, `context?`, `features` | Offer resolved or session claimed by another Consumer (Section 7.3) |
 | `context` | both | `session`, `context` (`DictationContext\|null`) | Replaces or clears Consumer-supplied context mid-session (Section 5.4.5) |
@@ -816,7 +836,8 @@ Failures are separated into four layers: **framing/transport errors** (close con
 | `invalid_state` | Operation illegal in current connection or session phase, or interrupted `end` |
 | `unsupported_feature` | Feature or extension was not negotiated in `hello` |
 | `limit_exceeded` | Connection, concurrent-session, or rate limit exceeded (closes on `hello`) |
-| `provider_unavailable` | No Provider connected, or Provider rejected, disconnected during, or timed out `start_session` |
+| `provider_unavailable` | No Capture Provider connected, or Provider rejected, disconnected during, or timed out `start_session` |
+| `insufficient_security` | Provider's Broker-assigned security level does not meet the focused Consumer's or session's `min_security` requirement |
 
 ### 8.2. Session termination and disconnect codes
 
@@ -827,6 +848,7 @@ Failures are separated into four layers: **framing/transport errors** (close con
 | `provider_disconnected` | Consumer / Offered | Provider dropped during `Capturing` or `Processing` |
 | `consumer_disconnected` | Provider | Owning Consumer dropped during `Starting`, `Capturing`, or `Processing` |
 | `offer_expired` | Offered Consumer | `offer` timed out or was superseded by a sibling connection |
+| `insufficient_security` | Provider | Focused Consumer rejected offer for insufficient Provider security |
 | `no_speech` | Consumer | Capture ended with no recognized speech |
 | `timeout` | Peer | `START_TIMEOUT` (Provider), `PROVIDER_TIMEOUT` (both, in `Capturing`/`Processing`), or `DELIVERY_TIMEOUT` (Consumer) |
 | `error` | Peer | Unrecoverable failure terminated the session |

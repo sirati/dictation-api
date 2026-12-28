@@ -216,7 +216,13 @@
           "description": "Broker instruction to start capturing a session. Capture Provider MUST answer with start_result.",
           "allOf": [
             { "$ref": "#/$defs/TargetBinding" },
-            { "required": ["event"], "properties": { "event": { "const": "start_session" } } }
+            {
+              "required": ["event"],
+              "properties": {
+                "event": { "const": "start_session" },
+                "reason": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
+              }
+            }
           ]
         },
         {

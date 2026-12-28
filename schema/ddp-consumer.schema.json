@@ -56,7 +56,17 @@
             "major": { "const": 0 },
             "minor": { "$ref": "ddp-common.schema.json#/$defs/UInt32" },
             "application": { "$ref": "ddp-common.schema.json#/$defs/ApplicationInfo" },
-            "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
+            "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" },
+            "min_security": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
+          }
+        },
+        {
+          "type": "object",
+          "description": "Atomically replace or clear this Consumer connection's standing minimum Provider security level.",
+          "required": ["op", "min_security"],
+          "properties": {
+            "op": { "const": "set_security" },
+            "min_security": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
           }
         },
         {
@@ -65,7 +75,8 @@
           "required": ["op"],
           "properties": {
             "op": { "const": "start" },
-            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] },
+            "min_security": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
           }
         },
         {
@@ -80,11 +91,12 @@
         },
         {
           "type": "object",
-          "description": "Decline a Broker-issued offer. Replies with EmptyOk.",
+          "description": "Decline a Broker-issued offer. Replies with EmptyOk. Non-null min_security rejects the insecure Provider fail-closed and triggers an automatic switch to a qualifying secure Provider while focused.",
           "required": ["op", "session"],
           "properties": {
             "op": { "const": "decline" },
-            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" }
+            "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
+            "min_security": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
           }
         },
         {
@@ -101,7 +113,8 @@
           "required": ["op"],
           "properties": {
             "op": { "const": "claim" },
-            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] }
+            "context": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/DictationContext" }, { "type": "null" }] },
+            "min_security": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/OpenCode" }, { "type": "null" }] }
           }
         },
         {
@@ -164,6 +177,7 @@
       "properties": {
         "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
         "provider": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+        "security_level": { "$ref": "ddp-common.schema.json#/$defs/OpenCode" },
         "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" },
         "status": { "$ref": "ddp-common.schema.json#/$defs/SessionStatus" },
         "latest_transcript": { "oneOf": [{ "$ref": "ddp-common.schema.json#/$defs/LiveTranscript" }, { "type": "null" }] },
@@ -189,7 +203,7 @@
       }
     },
     "ConsumerReply": {
-      "description": "Reply payload for a Consumer command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; start/accept/claim -> SessionSnapshot; query_active -> ActiveStatusReply; end -> EndReply; decline/context/ack/cancel -> EmptyOk.",
+      "description": "Reply payload for a Consumer command. Callers validate against the reply $def matching the originating op: hello -> HelloReply; start/accept/claim -> SessionSnapshot; query_active -> ActiveStatusReply; end -> EndReply; set_security/decline/context/live_transcript_edit/ack/cancel -> EmptyOk.",
       "anyOf": [
         { "$ref": "ddp-common.schema.json#/$defs/HelloReply" },
         { "$ref": "#/$defs/SessionSnapshot" },
@@ -207,6 +221,7 @@
             "event": { "const": "offer" },
             "session": { "$ref": "ddp-common.schema.json#/$defs/SessionId" },
             "provider": { "$ref": "ddp-common.schema.json#/$defs/NonEmptyIdentifier" },
+            "security_level": { "$ref": "ddp-common.schema.json#/$defs/OpenCode" },
             "features": { "$ref": "ddp-common.schema.json#/$defs/FeatureList" }
           }
         },

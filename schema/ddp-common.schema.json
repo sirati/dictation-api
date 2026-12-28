@@ -264,13 +264,22 @@
       "if": { "required": ["text"], "properties": { "text": { "const": "" } } },
       "then": { "required": ["submit"], "properties": { "submit": { "const": true } } }
     },
+    "SecurityLevelList": {
+      "type": "array",
+      "description": "Broker-defined ordered list of Provider security levels from least secure (index 0) to most secure. Default: [\"online\", \"offline\"].",
+      "items": { "$ref": "#/$defs/OpenCode" },
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true
+    },
     "HelloReply": {
       "type": "object",
       "required": ["major", "minor", "features"],
       "properties": {
         "major": { "const": 0 },
         "minor": { "$ref": "#/$defs/UInt32" },
-        "features": { "$ref": "#/$defs/FeatureList" }
+        "features": { "$ref": "#/$defs/FeatureList" },
+        "security_levels": { "$ref": "#/$defs/SecurityLevelList" }
       }
     },
     "ApiError": {
