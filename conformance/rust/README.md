@@ -81,9 +81,12 @@ Actions passed to `--focus-cmd`:
 
 Actions passed to `--policy-cmd`:
 
-- `reset`: Restore default permissive policy.
+- `reset`: Restore default permissive policy, default `["online", "offline"]` security levels, and clear all provider/app security rules.
 - `deny_op <role> <op>`: Reject `<op>` with `not_authorized` for `<role>` (`consumer` or `provider`).
 - `deny_end_policy`: Reply `{ "accepted": false, "code": "policy" }` directly to Consumer `end`.
+- `set_security_levels <comma_separated>`: Configure the Broker's ordered `security_levels` list (for example, `online,self_hosted,offline,enclave`).
+- `set_provider_security <provider_name> <security_level>`: Classify Providers matching `<provider_name>` to `<security_level>`.
+- `set_app_security <pid> <min_security>`: Set Broker-enforced minimum security level for OS `<pid>` (empty string clears).
 
 ### Broker trigger hook (`--broker-trigger-cmd` or `DDP_TEST_BROKER_TRIGGER_CMD`)
 

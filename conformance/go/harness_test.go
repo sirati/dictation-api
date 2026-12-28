@@ -99,6 +99,12 @@ func allCoreFeatures() []string {
 
 func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []string) (uint32, []string) {
 	t.Helper()
+	minor, negotiated, _, _ := helloConsumerWithSecurity(t, c, appID, appName, features, "")
+	return minor, negotiated
+}
+
+func helloConsumerWithSecurity(t *testing.T, c *Conn, appID, appName string, features []string, minSecurity string) (uint32, []string, []string, bool) {
+	t.Helper()
 	fields := map[string]any{
 		"major": 0,
 		"minor": 1,
@@ -109,6 +115,9 @@ func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []stri
 	}
 	if features != nil {
 		fields["features"] = features
+	}
+	if minSecurity != "" {
+		fields["min_security"] = minSecurity
 	}
 	f, evs, err := c.Call("hello", fields, 3*time.Second)
 	if err != nil {
@@ -122,7 +131,11 @@ func helloConsumer(t *testing.T, c *Conn, appID, appName string, features []stri
 	if err != nil {
 		t.Fatalf("invalid consumer HelloReply: %v (raw=%s)", err, string(f.Raw))
 	}
-	return minor, negotiated
+	secLevels, hasSecLevels, err := ExtractSecurityLevels(okObj)
+	if err != nil {
+		t.Fatalf("invalid consumer HelloReply.security_levels: %v (raw=%s)", err, string(f.Raw))
+	}
+	return minor, negotiated, secLevels, hasSecLevels
 }
 
 func helloProvider(t *testing.T, c *Conn, name string, features []string) (uint32, []string) {
@@ -253,7 +266,7 @@ func startCapturedSession(t *testing.T, cfg *SUTConfig, prov, cons *Conn, consPI
 	}
 
 	startEv, _ := waitForEvent(t, prov, "start_session", 3*time.Second)
-	if err := ValidateTargetBinding(startEv.Obj); err != nil {
+	if err := ValidateStartSession(startEv.Obj); err != nil {
 		t.Fatalf("invalid start_session event: %v (raw=%s)", err, string(startEv.Raw))
 	}
 	if startEv.Obj["captured"] != true {

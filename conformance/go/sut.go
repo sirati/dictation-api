@@ -222,6 +222,46 @@ func (c *SUTConfig) PolicySet(t *testing.T, env map[string]string) {
 	RunHook(t, "policy (-ddp.policy-cmd / DDP_TEST_POLICY_CMD)", c.PolicyCmd, env)
 }
 
+// PolicyReset immediately restores default Broker policy and security levels.
+func (c *SUTConfig) PolicyReset(t *testing.T) {
+	t.Helper()
+	if c.PolicyCmd == "" {
+		t.Skip("requires -ddp.policy-cmd / DDP_TEST_POLICY_CMD to configure Broker policy")
+	}
+	RunHook(t, "policy (-ddp.policy-cmd / DDP_TEST_POLICY_CMD)", c.PolicyCmd, map[string]string{
+		"DDP_POLICY_ACTION": "reset",
+	})
+}
+
+// PolicySetSecurityLevels configures the Broker's ordered security_levels list.
+func (c *SUTConfig) PolicySetSecurityLevels(t *testing.T, levels ...string) {
+	t.Helper()
+	c.PolicySet(t, map[string]string{
+		"DDP_POLICY_ACTION": "set_security_levels",
+		"DDP_POLICY_VALUE":  strings.Join(levels, ","),
+	})
+}
+
+// PolicySetProviderSecurity classifies a Provider name to a security level in the Broker.
+func (c *SUTConfig) PolicySetProviderSecurity(t *testing.T, providerName, level string) {
+	t.Helper()
+	c.PolicySet(t, map[string]string{
+		"DDP_POLICY_ACTION":   "set_provider_security",
+		"DDP_POLICY_PROVIDER": providerName,
+		"DDP_POLICY_VALUE":    level,
+	})
+}
+
+// PolicySetAppSecurity sets (or clears when minSecurity == "") Broker-enforced app_security for pid.
+func (c *SUTConfig) PolicySetAppSecurity(t *testing.T, pid int, minSecurity string) {
+	t.Helper()
+	c.PolicySet(t, map[string]string{
+		"DDP_POLICY_ACTION": "set_app_security",
+		"DDP_POLICY_PID":    strconv.Itoa(pid),
+		"DDP_POLICY_VALUE":  minSecurity,
+	})
+}
+
 // BrokerAction invokes the optional Broker trigger/shutdown hook.
 func (c *SUTConfig) BrokerAction(t *testing.T, action string) {
 	t.Helper()

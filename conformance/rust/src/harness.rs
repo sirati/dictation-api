@@ -9,7 +9,9 @@ use serde_json::{json, Value};
 use crate::sut::{
     resolve_endpoints, run_hook, AppInstanceProxy, HookOutcome, ResolvedEndpoints, SutConfig,
 };
-use crate::validate::{validate_feature_list, validate_session_snapshot};
+use crate::validate::{
+    validate_hello_reply, validate_session_snapshot, validate_start_session,
+};
 use crate::wire::{PeerRole, RawConn};
 
 pub const SHORT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -312,6 +314,12 @@ impl TestEnv {
         }
     }
 
+    pub fn policy_reset_best_effort(&self) {
+        if let Some(ref cmd) = self.cfg.policy_cmd {
+            let _ = run_hook(cmd, &["reset"]);
+        }
+    }
+
     pub fn trigger_broker_session(&self) -> Result<(), TestOutcome> {
         let cmd = self.cfg.broker_trigger_cmd.as_deref().ok_or_else(|| {
             TestOutcome::Skip("requires --broker-trigger-cmd / DDP_TEST_BROKER_TRIGGER_CMD".into())
@@ -337,6 +345,23 @@ impl TestEnv {
     }
 }
 
+/// RAII guard that restores Broker policy defaults (`reset`) on scope exit.
+pub struct PolicyResetGuard<'a> {
+    env: &'a TestEnv,
+}
+
+impl<'a> PolicyResetGuard<'a> {
+    pub fn new(env: &'a TestEnv) -> Self {
+        Self { env }
+    }
+}
+
+impl Drop for PolicyResetGuard<'_> {
+    fn drop(&mut self) {
+        self.env.policy_reset_best_effort();
+    }
+}
+
 // --- Tiny explicit wire helpers shared across tests (zero hidden state) ---
 
 pub fn consumer_hello(
@@ -345,21 +370,32 @@ pub fn consumer_hello(
     app_name: &str,
     features: &[&str],
 ) -> Result<Vec<String>, String> {
-    let (ok, _) = conn.call_ok(
-        json!({
-            "op": "hello",
-            "major": 0,
-            "minor": 1,
-            "application": { "id": app_id, "name": app_name },
-            "features": features,
-        }),
-        SHORT_TIMEOUT,
-    )?;
-    if ok.get("major").and_then(Value::as_u64) != Some(0) {
-        return Err(format!("HelloReply major != 0: {ok}"));
-    }
-    let feats = validate_feature_list(ok.get("features").ok_or("HelloReply missing features")?)?;
+    let (feats, _) = consumer_hello_with_security(conn, app_id, app_name, features, None)?;
     Ok(feats)
+}
+
+pub fn consumer_hello_with_security(
+    conn: &mut RawConn,
+    app_id: &str,
+    app_name: &str,
+    features: &[&str],
+    min_security: Option<&str>,
+) -> Result<(Vec<String>, Option<Vec<String>>), String> {
+    let mut cmd = json!({
+        "op": "hello",
+        "major": 0,
+        "minor": 1,
+        "application": { "id": app_id, "name": app_name },
+        "features": features,
+    });
+    if let Some(ms) = min_security {
+        cmd.as_object_mut()
+            .unwrap()
+            .insert("min_security".into(), Value::from(ms));
+    }
+    let (ok, _) = conn.call_ok(cmd, SHORT_TIMEOUT)?;
+    let (_, feats, sec_levels) = validate_hello_reply(&ok)?;
+    Ok((feats, sec_levels))
 }
 
 pub fn provider_hello(
@@ -376,6 +412,16 @@ pub fn provider_hello_with_role(
     role: Option<&str>,
     features: &[&str],
 ) -> Result<Vec<String>, String> {
+    let (feats, _) = provider_hello_full(conn, name, role, features)?;
+    Ok(feats)
+}
+
+pub fn provider_hello_full(
+    conn: &mut RawConn,
+    name: &str,
+    role: Option<&str>,
+    features: &[&str],
+) -> Result<(Vec<String>, Option<Vec<String>>), String> {
     let mut cmd = json!({
         "op": "hello",
         "major": 0,
@@ -389,11 +435,8 @@ pub fn provider_hello_with_role(
             .insert("role".into(), Value::from(r));
     }
     let (ok, _) = conn.call_ok(cmd, SHORT_TIMEOUT)?;
-    if ok.get("major").and_then(Value::as_u64) != Some(0) {
-        return Err(format!("HelloReply major != 0: {ok}"));
-    }
-    let feats = validate_feature_list(ok.get("features").ok_or("HelloReply missing features")?)?;
-    Ok(feats)
+    let (_, feats, sec_levels) = validate_hello_reply(&ok)?;
+    Ok((feats, sec_levels))
 }
 
 /// Run a complete Consumer `start` -> Provider `start_session` -> `start_result(true)` handshake,
@@ -409,6 +452,7 @@ pub fn start_captured_session(
     }
     let start_id = consumer.send_cmd(cmd)?;
     let (start_ev, _) = provider.expect_event("start_session", SHORT_TIMEOUT)?;
+    validate_start_session(&start_ev)?;
     let sid = start_ev
         .get("session")
         .and_then(Value::as_str)

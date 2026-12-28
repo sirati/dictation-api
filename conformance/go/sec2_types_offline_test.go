@@ -438,12 +438,25 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 		t.Errorf("ValidateEndpointObject accepted unsupported major=1")
 	}
 
-	// §4.1 / §6.1 HelloReply validation (major == 0).
-	if minor, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":0,"minor":1,"features":["visualization","live_transcript","end_intent","context"]}`)); err != nil || minor != 1 {
+	// §4.1 / §5.5 / §6.1 HelloReply validation (major == 0, optional security_levels).
+	if minor, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":0,"minor":1,"features":["visualization","live_transcript","end_intent","context"],"security_levels":["online","offline"]}`)); err != nil || minor != 1 {
 		t.Errorf("RFC HelloReply example failed: minor=%d err=%v", minor, err)
+	}
+	if _, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":0,"minor":1,"features":[]}`)); err != nil {
+		t.Errorf("HelloReply without security_levels failed: %v", err)
 	}
 	if _, _, err := ValidateHelloReply(decodeMustIJSON(t, `{"major":1,"minor":0,"features":[]}`)); err == nil {
 		t.Errorf("ValidateHelloReply accepted unsupported major=1")
+	}
+	for _, badHR := range []string{
+		`{"major":0,"minor":1,"features":[],"security_levels":null}`,
+		`{"major":0,"minor":1,"features":[],"security_levels":[]}`,
+		`{"major":0,"minor":1,"features":[],"security_levels":["online","online"]}`,
+		`{"major":0,"minor":1,"features":[],"security_levels":["Online"]}`,
+	} {
+		if _, _, err := ValidateHelloReply(decodeMustIJSON(t, badHR)); err == nil {
+			t.Errorf("ValidateHelloReply accepted invalid security_levels: %s", badHR)
+		}
 	}
 
 	// §3.5 Wire envelope examples.
@@ -512,8 +525,8 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 	if err := ValidateDictationContext(decodeMustIJSON(t, `{"field_kind":"comment","location":"Thread: dictation","title":"DDP 0.1 Protocol Revision","summary":"Adding typed context entries and post-processor chaining.","before_cursor":"Please clarify that ","selected":"","after_cursor":"","items":[{"kind":"conversation_turn","role":"assistant","text":"The Broker enforces at most one capturing session at a time."},{"kind":"quoted_excerpt","role":"assistant","label":"Quoted passage being commented on","text":"at most one capturing session at a time"}],"vocabulary":["RFC-Draft","LiveTranscript","DictationContext"]}`)); err != nil {
 		t.Errorf("RFC DictationContext example invalid: %v", err)
 	}
-	// §6.4 SessionSnapshot (including optional last_edit_revision)
-	snapFrame, err := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","features":["visualization","live_transcript","live_transcript_edit","context"],"status":{"phase":"capturing","state":"ok","stalled":false},"latest_transcript":{"revision":2,"stable":"Hello ","tentative":"world","acked_edit_revision":1},"last_edit_revision":1}}`))
+	// §6.4 SessionSnapshot (including optional security_level and last_edit_revision)
+	snapFrame, err := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","security_level":"offline","features":["visualization","live_transcript","live_transcript_edit","context"],"status":{"phase":"capturing","state":"ok","stalled":false},"latest_transcript":{"revision":2,"stable":"Hello ","tentative":"world","acked_edit_revision":1},"last_edit_revision":1}}`))
 	if err != nil {
 		t.Fatalf("ParseFrame SessionSnapshot: %v", err)
 	}
@@ -523,6 +536,67 @@ func TestSec2_RFC_WireExamples(t *testing.T) {
 	badSnapFrame, _ := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","features":[],"status":{"phase":"capturing","state":"ok","stalled":false},"last_edit_revision":null}}`))
 	if _, _, err := ValidateSessionSnapshot(badSnapFrame.OK); err == nil {
 		t.Errorf("SessionSnapshot with last_edit_revision=null must be rejected")
+	}
+	badSnapSLNull, _ := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","security_level":null,"features":[],"status":{"phase":"capturing","state":"ok","stalled":false}}}`))
+	if _, _, err := ValidateSessionSnapshot(badSnapSLNull.OK); err == nil {
+		t.Errorf("SessionSnapshot with security_level=null must be rejected")
+	}
+	badSnapSLBad, _ := ParseFrame([]byte(`{"id":3,"ok":{"session":"s-42","provider":"Local ASR","security_level":"OFFLINE","features":[],"status":{"phase":"capturing","state":"ok","stalled":false}}}`))
+	if _, _, err := ValidateSessionSnapshot(badSnapSLBad.OK); err == nil {
+		t.Errorf("SessionSnapshot with invalid OpenCode security_level must be rejected")
+	}
+
+	// §6.2 offer & §7.2 start_session (with security_level and reason)
+	offerOK, err := ParseFrame([]byte(`{"event":"offer","session":"s-42","provider":"Local ASR","security_level":"offline","features":["context"]}`))
+	if err != nil {
+		t.Fatalf("ParseFrame offer: %v", err)
+	}
+	if err := ValidateOfferEvent(offerOK.Obj); err != nil {
+		t.Errorf("valid offer with security_level rejected: %v", err)
+	}
+	for _, badOffer := range []string{
+		`{"event":"offer","session":"s-42","provider":"Local ASR","security_level":null,"features":[]}`,
+		`{"event":"offer","session":"s-42","provider":"Local ASR","security_level":"BAD","features":[]}`,
+	} {
+		f, _ := ParseFrame([]byte(badOffer))
+		if err := ValidateOfferEvent(f.Obj); err == nil {
+			t.Errorf("ValidateOfferEvent accepted invalid frame: %s", badOffer)
+		}
+	}
+	for _, goodSS := range []string{
+		`{"event":"start_session","session":"s-42","captured":false,"features":[],"reason":"security_switch"}`,
+		`{"event":"start_session","session":"s-42","captured":true,"features":[],"reason":"consumer_start"}`,
+		`{"event":"start_session","session":"s-42","captured":false,"features":[],"reason":null}`,
+	} {
+		f, err := ParseFrame([]byte(goodSS))
+		if err != nil {
+			t.Fatalf("ParseFrame start_session: %v", err)
+		}
+		if err := ValidateStartSession(f.Obj); err != nil {
+			t.Errorf("ValidateStartSession rejected valid frame %s: %v", goodSS, err)
+		}
+	}
+	badSS, _ := ParseFrame([]byte(`{"event":"start_session","session":"s-42","captured":false,"features":[],"reason":"BAD_REASON"}`))
+	if err := ValidateStartSession(badSS.Obj); err == nil {
+		t.Errorf("ValidateStartSession accepted invalid reason")
+	}
+
+	// §5.5 SecurityLevelList bounds (1..=64 unique OpenCodes)
+	max64Levels := make([]string, MaxSecurityLevels)
+	for i := range max64Levels {
+		max64Levels[i] = "lvl_" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+	}
+	if err := ValidateSecurityLevelList(max64Levels); err != nil {
+		t.Errorf("64 unique security levels rejected: %v", err)
+	}
+	if err := ValidateSecurityLevelList([]string{}); err == nil {
+		t.Errorf("empty SecurityLevelList accepted")
+	}
+	if err := ValidateSecurityLevelList(append(append([]string(nil), max64Levels...), "lvl_extra")); err == nil {
+		t.Errorf("65 security levels accepted")
+	}
+	if err := ValidateSecurityLevelList([]string{"online", "online"}); err == nil {
+		t.Errorf("duplicate security levels accepted")
 	}
 	// §7.3 target_updated
 	tuFrame, err := ParseFrame([]byte(`{"event":"target_updated","session":"s-42","captured":true,"target":{"id":"org.example.chat","name":"Example Chat"},"context":{"field_kind":"chat","location":"#engineering","before_cursor":"Looks good, "},"features":["visualization","live_transcript","context"]}`))

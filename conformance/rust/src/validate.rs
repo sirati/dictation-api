@@ -12,6 +12,7 @@ pub const MAX_CONTEXT_ITEMS: usize = 32;
 pub const MAX_CONTEXT_TOTAL_BYTES: usize = 65_536;
 pub const MAX_CONTEXT_VOCABULARY: usize = 128;
 pub const MAX_FEATURES: usize = 64;
+pub const MAX_SECURITY_LEVELS: usize = 64;
 pub const MAX_VISUALIZATION_BANDS: usize = 16;
 pub const MAX_SAFE_INT: u64 = 9_007_199_254_740_991;
 pub const MAX_JSON_DEPTH: usize = 32;
@@ -405,6 +406,54 @@ pub fn validate_feature_list(v: &Value) -> Result<Vec<String>, String> {
         out.push(s.to_string());
     }
     Ok(out)
+}
+
+/// Validate `SecurityLevelList` (§5.5): 1..=64 unique `OpenCode` values ordered least to most secure.
+pub fn validate_security_level_list(v: &Value) -> Result<Vec<String>, String> {
+    let arr = v.as_array().ok_or("security_levels must be an array")?;
+    if arr.is_empty() || arr.len() > MAX_SECURITY_LEVELS {
+        return Err(format!(
+            "security_levels count {} outside 1..={MAX_SECURITY_LEVELS}",
+            arr.len()
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or("security_levels entry must be a string")?;
+        if !is_open_code(s) {
+            return Err(format!("invalid security level {s:?}"));
+        }
+        if !seen.insert(s.to_string()) {
+            return Err(format!("duplicate security level {s:?}"));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+/// Validate `HelloReply` (§4.1, §5.5, §6.1, §7.1), returning `(minor, features, security_levels)`.
+pub fn validate_hello_reply(v: &Value) -> Result<(u32, Vec<String>, Option<Vec<String>>), String> {
+    let obj = v.as_object().ok_or("HelloReply must be an object")?;
+    if obj.get("major").and_then(Value::as_u64) != Some(0) {
+        return Err(format!("HelloReply.major must be 0: {v}"));
+    }
+    let minor_val = obj.get("minor").ok_or("HelloReply.minor missing")?;
+    if !is_uint32(minor_val) {
+        return Err(format!("invalid HelloReply.minor {minor_val}"));
+    }
+    let minor = minor_val.as_u64().unwrap() as u32;
+    let features = validate_feature_list(
+        obj.get("features")
+            .ok_or("HelloReply.features missing")?,
+    )?;
+    let security_levels = match obj.get("security_levels") {
+        None => None,
+        Some(sl) => Some(validate_security_level_list(sl)?),
+    };
+    Ok((minor, features, security_levels))
 }
 
 /// `ContextText`: <= 4096 UTF-8 octets, no ASCII control characters except HT (0x09), LF (0x0A), CR (0x0D).
@@ -849,6 +898,14 @@ pub fn validate_session_snapshot(v: &Value) -> Result<(), String> {
     if !is_non_empty_identifier(provider) {
         return Err(format!("invalid SessionSnapshot.provider {provider:?}"));
     }
+    if let Some(sl) = obj.get("security_level") {
+        let s = sl
+            .as_str()
+            .ok_or("SessionSnapshot.security_level must be a string")?;
+        if !is_open_code(s) {
+            return Err(format!("invalid SessionSnapshot.security_level {s:?}"));
+        }
+    }
     let features = obj
         .get("features")
         .ok_or("SessionSnapshot.features missing")?;
@@ -913,6 +970,61 @@ pub fn validate_target_binding(v: &Value) -> Result<(), String> {
     }
     if !captured && !features.is_empty() {
         return Err("TargetBinding.features must be empty when captured=false".into());
+    }
+    Ok(())
+}
+
+/// Validate Consumer `offer` event per RFC §6.2 & §6.5.
+pub fn validate_offer_event(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("offer event must be an object")?;
+    if obj.get("event").and_then(Value::as_str) != Some("offer") {
+        return Err(format!("expected event='offer', got {:?}", obj.get("event")));
+    }
+    let sid = obj
+        .get("session")
+        .and_then(Value::as_str)
+        .ok_or("offer.session missing")?;
+    if !is_session_id(sid) {
+        return Err(format!("invalid offer.session {sid:?}"));
+    }
+    let provider = obj
+        .get("provider")
+        .and_then(Value::as_str)
+        .ok_or("offer.provider missing")?;
+    if !is_non_empty_identifier(provider) {
+        return Err(format!("invalid offer.provider {provider:?}"));
+    }
+    if let Some(sl) = obj.get("security_level") {
+        let s = sl
+            .as_str()
+            .ok_or("offer.security_level must be a string")?;
+        if !is_open_code(s) {
+            return Err(format!("invalid offer.security_level {s:?}"));
+        }
+    }
+    validate_feature_list(obj.get("features").ok_or("offer.features missing")?)?;
+    Ok(())
+}
+
+/// Validate Provider `start_session` event per RFC §7.2 & `ddp-provider.schema.json`.
+pub fn validate_start_session(v: &Value) -> Result<(), String> {
+    let obj = v.as_object().ok_or("start_session must be an object")?;
+    if obj.get("event").and_then(Value::as_str) != Some("start_session") {
+        return Err(format!(
+            "expected event='start_session', got {:?}",
+            obj.get("event")
+        ));
+    }
+    validate_target_binding(v)?;
+    if let Some(reason) = obj.get("reason") {
+        if !reason.is_null() {
+            let s = reason
+                .as_str()
+                .ok_or("start_session.reason must be string or null")?;
+            if !is_open_code(s) {
+                return Err(format!("invalid start_session.reason {s:?}"));
+            }
+        }
     }
     Ok(())
 }

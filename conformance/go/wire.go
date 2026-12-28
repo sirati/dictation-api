@@ -31,6 +31,7 @@ const (
 	MaxContextTotalBytes  = 65536   // Combined UTF-8 octets across context text fields
 	MaxContextVocabulary  = 128     // Unique NonEmptyIdentifier entries
 	MaxFeatureListItems   = 64      // Unique FeatureId entries
+	MaxSecurityLevels     = 64      // Unique OpenCode entries in SecurityLevelList
 	MaxIdentifierBytes    = 256     // NonEmptyIdentifier / DiagnosticMessage UTF-8 octets
 	MaxSessionIDBytes     = 128     // SessionId UTF-8 octets
 	MaxOpenCodeBytes      = 64      // OpenCode ASCII octets

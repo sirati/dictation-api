@@ -26,11 +26,12 @@ use crate::validate::{
     is_non_empty_identifier, is_non_negative_safe_int, is_normalized_unit, is_open_code,
     is_positive_safe_int, is_session_id, is_uint32, parse_wire_frame, validate_application_info,
     validate_broker_frame_envelope, validate_dictation_context, validate_endpoint_doc,
-    validate_feature_list, validate_finished_event, validate_ijson_object,
-    validate_live_transcript, validate_live_transcript_edit, validate_process_session,
-    validate_provider_status, validate_session_snapshot, validate_session_status,
-    validate_target_binding, validate_transcript, validate_visualization_frame,
-    MAX_CONTEXT_ITEMS, MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_TOTAL_BYTES, MAX_FRAME_BYTES,
+    validate_feature_list, validate_finished_event, validate_hello_reply, validate_ijson_object,
+    validate_live_transcript, validate_live_transcript_edit, validate_offer_event,
+    validate_process_session, validate_provider_status, validate_security_level_list,
+    validate_session_snapshot, validate_session_status, validate_start_session,
+    validate_target_binding, validate_transcript, validate_visualization_frame, MAX_CONTEXT_ITEMS,
+    MAX_CONTEXT_TEXT_BYTES, MAX_CONTEXT_TOTAL_BYTES, MAX_FRAME_BYTES, MAX_SECURITY_LEVELS,
 };
 use crate::wire::{PeerRole, RawConn, ReadEvent};
 
@@ -448,11 +449,34 @@ pub fn check_payload_validators() -> Result<(), String> {
     validate_session_snapshot(&json!({
         "session": "s-1",
         "provider": "Test",
+        "security_level": "offline",
         "features": ["live_transcript", "live_transcript_edit"],
         "status": { "phase": "capturing", "state": "ok", "stalled": false },
         "latest_transcript": null,
         "last_edit_revision": 3
     }))?;
+    if validate_session_snapshot(&json!({
+        "session": "s-1",
+        "provider": "Test",
+        "security_level": null,
+        "features": [],
+        "status": { "phase": "capturing", "state": "ok", "stalled": false }
+    }))
+    .is_ok()
+    {
+        return Err("SessionSnapshot accepted null security_level".into());
+    }
+    if validate_session_snapshot(&json!({
+        "session": "s-1",
+        "provider": "Test",
+        "security_level": "OFFLINE",
+        "features": [],
+        "status": { "phase": "capturing", "state": "ok", "stalled": false }
+    }))
+    .is_ok()
+    {
+        return Err("SessionSnapshot accepted invalid OpenCode security_level".into());
+    }
     if validate_session_snapshot(&json!({
         "session": "s-1",
         "provider": "Test",
@@ -463,6 +487,64 @@ pub fn check_payload_validators() -> Result<(), String> {
     .is_ok()
     {
         return Err("SessionSnapshot accepted null last_edit_revision".into());
+    }
+    validate_security_level_list(&json!(["online", "offline"]))?;
+    validate_security_level_list(&json!((0..MAX_SECURITY_LEVELS).map(|i| format!("lvl_{i}")).collect::<Vec<_>>()))?;
+    for bad_sl in [
+        json!([]),
+        json!(null),
+        json!(["online", "online"]),
+        json!(["Online"]),
+        json!((0..=MAX_SECURITY_LEVELS).map(|i| format!("lvl_{i}")).collect::<Vec<_>>()),
+    ] {
+        if validate_security_level_list(&bad_sl).is_ok() {
+            return Err(format!("SecurityLevelList accepted invalid value: {bad_sl}"));
+        }
+    }
+    validate_hello_reply(&json!({
+        "major": 0, "minor": 1, "features": ["context"],
+        "security_levels": ["online", "self_hosted", "offline", "enclave"]
+    }))?;
+    validate_hello_reply(&json!({ "major": 0, "minor": 1, "features": [] }))?;
+    for bad_hr in [
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": null }),
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": [] }),
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": ["online", "online"] }),
+    ] {
+        if validate_hello_reply(&bad_hr).is_ok() {
+            return Err(format!("HelloReply accepted invalid security_levels: {bad_hr}"));
+        }
+    }
+    validate_offer_event(&json!({
+        "event": "offer", "session": "s-1", "provider": "ASR",
+        "security_level": "online", "features": []
+    }))?;
+    validate_offer_event(&json!({
+        "event": "offer", "session": "s-1", "provider": "ASR", "features": []
+    }))?;
+    for bad_offer in [
+        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "security_level": null, "features": [] }),
+        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "security_level": "BAD", "features": [] }),
+    ] {
+        if validate_offer_event(&bad_offer).is_ok() {
+            return Err(format!("offer accepted invalid security_level: {bad_offer}"));
+        }
+    }
+    validate_start_session(&json!({
+        "event": "start_session", "session": "s-1", "captured": false,
+        "features": [], "reason": "security_switch"
+    }))?;
+    validate_start_session(&json!({
+        "event": "start_session", "session": "s-1", "captured": true,
+        "features": [], "reason": null
+    }))?;
+    if validate_start_session(&json!({
+        "event": "start_session", "session": "s-1", "captured": false,
+        "features": [], "reason": "BAD_REASON"
+    }))
+    .is_ok()
+    {
+        return Err("start_session accepted invalid OpenCode reason".into());
     }
     validate_target_binding(&json!({
         "session": "s-1",
@@ -674,10 +756,14 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
 
     // Valid Consumer frames
     let valid_consumer = [
-        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "live_transcript", "live_transcript_edit", "org.ex.x@1"] }),
-        json!({ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["context"] } }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "features": ["visualization", "live_transcript", "live_transcript_edit", "org.ex.x@1"], "min_security": "offline" }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "org.a", "name": "A" }, "min_security": null }),
+        json!({ "id": 1, "ok": { "major": 0, "minor": 1, "features": ["context"], "security_levels": ["online", "offline"] } }),
+        json!({ "id": 10, "op": "set_security", "min_security": "offline" }),
+        json!({ "id": 11, "op": "set_security", "min_security": null }),
         json!({
             "id": 2, "op": "start",
+            "min_security": "offline",
             "context": {
                 "field_kind": "comment",
                 "language": "rust",
@@ -694,18 +780,23 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
                 "vocabulary": ["Foo"]
             }
         }),
-        json!({ "id": 2, "ok": { "session": "s-1", "provider": "ASR", "features": ["live_transcript", "live_transcript_edit", "context"], "status": { "phase": "capturing", "state": "ok", "stalled": false }, "latest_transcript": { "revision": 1, "stable": "hi", "tentative": "", "acked_edit_revision": 1 }, "last_edit_revision": 1 } }),
+        json!({ "id": 2, "ok": { "session": "s-1", "provider": "ASR", "security_level": "offline", "features": ["live_transcript", "live_transcript_edit", "context"], "status": { "phase": "capturing", "state": "ok", "stalled": false }, "latest_transcript": { "revision": 1, "stable": "hi", "tentative": "", "acked_edit_revision": 1 }, "last_edit_revision": 1 } }),
+        json!({ "id": 12, "op": "decline", "session": "s-1", "min_security": "offline" }),
+        json!({ "id": 13, "op": "decline", "session": "s-1", "min_security": null }),
+        json!({ "id": 14, "op": "claim", "min_security": "offline" }),
         json!({ "id": 3, "op": "query_active" }),
         json!({ "id": 3, "ok": { "active": true } }),
         json!({ "id": 4, "op": "live_transcript_edit", "session": "s-1", "edit": { "edit_revision": 1, "base_revision": 0, "text": "edited" } }),
         json!({ "id": 5, "op": "end", "session": "s-1" }),
         json!({ "id": 5, "ok": { "accepted": false, "code": "user_continuing", "message": "PTT" } }),
         json!({ "id": 6, "error": { "code": "not_focused", "message": "Unfocused." } }),
-        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "features": [] }),
+        json!({ "id": 7, "error": { "code": "insufficient_security", "message": "Requires offline." } }),
+        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "security_level": "online", "features": [] }),
         json!({ "event": "live_transcript", "session": "s-1", "transcript": { "revision": 2, "stable": "edited", "tentative": "", "acked_edit_revision": 1 } }),
         json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "", "submit": true, "acked_edit_revision": 1 } }),
         json!({ "event": "active_cleared" }),
         json!({ "event": "ended", "session": "s-1", "code": "transferred" }),
+        json!({ "event": "ended", "session": "s-1", "code": "insufficient_security" }),
         json!({ "event": "disconnected", "code": "broker_shutdown" }),
     ];
     for (i, frame) in valid_consumer.iter().enumerate() {
@@ -722,9 +813,17 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         json!({ "id": 1, "op": "hello", "major": 1, "minor": 0, "application": { "id": "a", "name": "A" } }),
         json!({ "id": 1, "op": "hello", "major": 2, "minor": 0, "application": { "id": "a", "name": "A" } }),
         json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "a", "name": "A" }, "features": null }),
+        json!({ "id": 1, "op": "hello", "major": 0, "minor": 1, "application": { "id": "a", "name": "A" }, "min_security": "BAD" }),
+        json!({ "id": 1, "op": "set_security" }),
+        json!({ "id": 1, "op": "set_security", "min_security": "BAD" }),
+        json!({ "id": 1, "op": "start", "min_security": 123 }),
+        json!({ "id": 1, "op": "decline", "session": "s-1", "min_security": "" }),
+        json!({ "id": 1, "op": "claim", "min_security": "Upper" }),
         json!({ "id": 1, "op": "query_active", "ok": {} }),
         json!({ "id": 2, "op": "context", "session": "s-1", "context": { "items": too_many_items } }),
         json!({ "id": 3, "op": "live_transcript_edit", "session": "s-1", "edit": { "edit_revision": 0, "base_revision": 0, "text": "" } }),
+        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "security_level": null, "features": [] }),
+        json!({ "event": "offer", "session": "s-1", "provider": "ASR", "security_level": "BAD", "features": [] }),
         json!({ "event": "transcript", "session": "s-1", "transcript": { "text": "" } }),
         json!({ "event": "live_transcript", "session": "s-1", "transcript": { "revision": 1, "stable": "", "tentative": "", "acked_edit_revision": -1 } }),
         json!({ "event": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok" } }),
@@ -735,18 +834,54 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         }
     }
 
-    // Validate SessionSnapshot $def directly (ConsumerReply anyOf includes open EmptyOk)
+    // Validate SessionSnapshot & HelloReply $defs directly (ConsumerReply anyOf includes open EmptyOk)
+    schemas
+        .validate(
+            "ddp-common.schema.json",
+            "/$defs/HelloReply",
+            &json!({
+                "major": 0, "minor": 1, "features": ["context"],
+                "security_levels": ["online", "self_hosted", "offline", "enclave"]
+            }),
+        )
+        .map_err(|e| format!("valid HelloReply failed schema: {e}"))?;
+    for bad_hr in [
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": [] }),
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": null }),
+        json!({ "major": 0, "minor": 1, "features": [], "security_levels": ["online", "online"] }),
+    ] {
+        if schemas
+            .validate("ddp-common.schema.json", "/$defs/HelloReply", &bad_hr)
+            .is_ok()
+        {
+            return Err(format!("HelloReply schema accepted invalid payload: {bad_hr}"));
+        }
+    }
     schemas
         .validate(
             "ddp-consumer.schema.json",
             "/$defs/SessionSnapshot",
             &json!({
-                "session": "s-1", "provider": "ASR", "features": ["live_transcript", "live_transcript_edit"],
+                "session": "s-1", "provider": "ASR", "security_level": "offline",
+                "features": ["live_transcript", "live_transcript_edit"],
                 "status": { "phase": "capturing", "state": "ok", "stalled": false },
                 "latest_transcript": null, "last_edit_revision": 2
             }),
         )
         .map_err(|e| format!("valid SessionSnapshot failed schema: {e}"))?;
+    if schemas
+        .validate(
+            "ddp-consumer.schema.json",
+            "/$defs/SessionSnapshot",
+            &json!({
+                "session": "s-1", "provider": "ASR", "security_level": null, "features": [],
+                "status": { "phase": "capturing", "state": "ok", "stalled": false }
+            }),
+        )
+        .is_ok()
+    {
+        return Err("SessionSnapshot schema accepted security_level: null".into());
+    }
     if schemas
         .validate(
             "ddp-consumer.schema.json",
@@ -773,6 +908,9 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         json!({ "id": 5, "op": "resolve_end", "session": "s-1", "request_id": 1, "accepted": true }),
         json!({ "id": 6, "op": "complete", "session": "s-1", "transcript": { "text": "done", "acked_edit_revision": 1 }, "post_process": false }),
         json!({ "event": "start_session", "session": "s-1", "captured": false, "features": [] }),
+        json!({ "event": "start_session", "session": "s-1", "captured": false, "features": [], "reason": "security_switch" }),
+        json!({ "event": "start_session", "session": "s-1", "captured": true, "features": [], "reason": "consumer_start" }),
+        json!({ "event": "start_session", "session": "s-1", "captured": false, "features": [], "reason": null }),
         json!({
             "event": "process_session",
             "session": "s-1",
@@ -820,6 +958,8 @@ pub fn check_companion_schemas(dir: &Path) -> Result<(), String> {
         json!({ "id": 3, "op": "status", "session": "s-1", "status": { "phase": "capturing", "state": "ok", "stalled": false } }),
         // captured=false forbids non-empty features
         json!({ "event": "target_updated", "session": "s-1", "captured": false, "features": ["context"] }),
+        json!({ "event": "start_session", "session": "s-1", "captured": false, "features": ["context"], "reason": "security_switch" }),
+        json!({ "event": "start_session", "session": "s-1", "captured": false, "features": [], "reason": "BAD_REASON" }),
         // non-null context without "context" feature
         json!({ "event": "target_updated", "session": "s-1", "captured": true, "context": { "field_kind": "code" }, "features": [] }),
         // process_session non-null latest_edit without "live_transcript_edit" feature

@@ -70,6 +70,40 @@ func ValidateFeatureList(items []string) error {
 	return nil
 }
 
+// ValidateSecurityLevelList checks RFC-DRAFT §5.5 SecurityLevelList (1..=64 unique OpenCodes).
+func ValidateSecurityLevelList(items []string) error {
+	if len(items) < 1 || len(items) > MaxSecurityLevels {
+		return fmt.Errorf("security_levels has %d items (must be 1..=%d)", len(items), MaxSecurityLevels)
+	}
+	seen := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if err := ValidateOpenCode(item); err != nil {
+			return fmt.Errorf("security_levels entry %q: %w", item, err)
+		}
+		if _, dup := seen[item]; dup {
+			return fmt.Errorf("duplicate security level %q in SecurityLevelList", item)
+		}
+		seen[item] = struct{}{}
+	}
+	return nil
+}
+
+// ExtractSecurityLevels extracts and validates an optional security_levels field from HelloReply.
+func ExtractSecurityLevels(obj map[string]any) ([]string, bool, error) {
+	raw, exists := obj["security_levels"]
+	if !exists {
+		return nil, false, nil
+	}
+	levels, err := extractStringList(raw, "HelloReply.security_levels")
+	if err != nil {
+		return nil, true, err
+	}
+	if err := ValidateSecurityLevelList(levels); err != nil {
+		return nil, true, err
+	}
+	return levels, true, nil
+}
+
 // ValidateNonEmptyIdentifier checks RFC-DRAFT §2.3 NonEmptyIdentifier:
 // 1..=256 UTF-8 octets with no ASCII control characters (%x00-1F, %x7F).
 func ValidateNonEmptyIdentifier(s string) error {
@@ -577,7 +611,7 @@ func validateStatusBase(obj map[string]any) error {
 	return nil
 }
 
-// ValidateHelloReply validates HelloReply per RFC-DRAFT §4.1.
+// ValidateHelloReply validates HelloReply per RFC-DRAFT §4.1, §5.5, §6.1, and §7.1.
 func ValidateHelloReply(obj map[string]any) (uint32, []string, error) {
 	maj, err := parseExactInt64(obj["major"])
 	if err != nil || maj != 0 {
@@ -592,6 +626,9 @@ func ValidateHelloReply(obj map[string]any) (uint32, []string, error) {
 		return 0, nil, err
 	}
 	if err := ValidateFeatureList(feats); err != nil {
+		return 0, nil, err
+	}
+	if _, _, err := ExtractSecurityLevels(obj); err != nil {
 		return 0, nil, err
 	}
 	return minor, feats, nil
@@ -612,6 +649,15 @@ func ValidateSessionSnapshot(obj map[string]any) (string, []string, error) {
 	}
 	if err := ValidateNonEmptyIdentifier(prov); err != nil {
 		return "", nil, err
+	}
+	if v, exists := obj["security_level"]; exists {
+		s, ok := v.(string)
+		if !ok {
+			return "", nil, errors.New("SessionSnapshot.security_level must be string")
+		}
+		if err := ValidateOpenCode(s); err != nil {
+			return "", nil, fmt.Errorf("SessionSnapshot.security_level: %w", err)
+		}
 	}
 	feats, err := extractStringList(obj["features"], "SessionSnapshot.features")
 	if err != nil {
@@ -696,6 +742,61 @@ func ValidateTargetBinding(obj map[string]any) error {
 		}
 		if err := ValidateDictationContext(cObj); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// ValidateOfferEvent validates Consumer offer events per RFC-DRAFT §6.2 & §6.5.
+func ValidateOfferEvent(obj map[string]any) error {
+	if obj["event"] != "offer" {
+		return fmt.Errorf("expected event=offer, got %v", obj["event"])
+	}
+	sess, ok := obj["session"].(string)
+	if !ok {
+		return errors.New("offer.session must be string")
+	}
+	if err := ValidateSessionID(sess); err != nil {
+		return err
+	}
+	prov, ok := obj["provider"].(string)
+	if !ok {
+		return errors.New("offer.provider must be string")
+	}
+	if err := ValidateNonEmptyIdentifier(prov); err != nil {
+		return err
+	}
+	if v, exists := obj["security_level"]; exists {
+		s, ok := v.(string)
+		if !ok {
+			return errors.New("offer.security_level must be string")
+		}
+		if err := ValidateOpenCode(s); err != nil {
+			return fmt.Errorf("offer.security_level: %w", err)
+		}
+	}
+	feats, err := extractStringList(obj["features"], "offer.features")
+	if err != nil {
+		return err
+	}
+	return ValidateFeatureList(feats)
+}
+
+// ValidateStartSession validates Provider start_session events per RFC-DRAFT §7.2 & ddp-provider.schema.json.
+func ValidateStartSession(obj map[string]any) error {
+	if obj["event"] != "start_session" {
+		return fmt.Errorf("expected event=start_session, got %v", obj["event"])
+	}
+	if err := ValidateTargetBinding(obj); err != nil {
+		return err
+	}
+	if v, exists := obj["reason"]; exists && v != nil {
+		s, ok := v.(string)
+		if !ok {
+			return errors.New("start_session.reason must be string or null")
+		}
+		if err := ValidateOpenCode(s); err != nil {
+			return fmt.Errorf("start_session.reason: %w", err)
 		}
 	}
 	return nil

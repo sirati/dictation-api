@@ -20,6 +20,7 @@ An independent, black-box, zero-dependency Go conformance test suite for the Des
 - [sec3_transport_live_test.go](sec3_transport_live_test.go): Live Broker tests for §3 (`endpoint.json` and `0700`/`0600` permissions, raw framing, `MAX_FRAME_BYTES`, `MAX_JSON_DEPTH`, peer non-command envelopes, duplicate in-flight `id`, async out-of-order replies, response-before-event ordering, slow-consumer queue bounds, graceful shutdown).
 - [sec4_versioning_live_test.go](sec4_versioning_live_test.go): Live Broker tests for §4 (pre-`hello` `not_authorized`, duplicate `hello` before payload inspection, `HELLO_TIMEOUT`, missing/non-UInt32 `major` retry, `major != 0` before 0.1 schema check, minor negotiation, unknown properties, open enums, unknown `op`, feature intersection and event suppression, `live_transcript_edit` dependency on `live_transcript`).
 - [sec5_lifecycle_live_test.go](sec5_lifecycle_live_test.go): Live Broker tests for §5 (concurrency invariant and `>= 8` overlapping sessions, full 4-phase disconnect matrix, visualization bounds and `<= 30 Hz` throttling, monotonic full-replacement `LiveTranscript`, `live_transcript_edit` validation/relay/claim/asymmetric processor storage, `ProviderStatus` vs `SessionStatus`, per-session `heartbeat` and `STALL_TIMEOUT` / `PROVIDER_TIMEOUT`, empty `Transcript` + `submit` rules, structured `DictationContext` bounds and asymmetric processor storage).
+- [sec5_security_levels_live_test.go](sec5_security_levels_live_test.go): Live Broker tests for §5.5, §6.1–§6.3, §7.2, and §7.5 (default and custom ordered `security_levels`, unclassified provider fallback, `set_security`, proactive `begin` rejection and automatic `security_switch`, focus isolation, Broker `app_security` on non-DDP PIDs, reactive `decline(min_security)`, `start`/`query_active`/`claim` security gating, and `"processor"` stage security gating).
 - [sec6_consumer_live_test.go](sec6_consumer_live_test.go): Live Broker tests for §6 (`start` focus-before-session-state, conflicts, target retention, `START_TIMEOUT`, `offer`/`accept`/`decline` siblings and fast-`complete` buffering, `query_active`/`active_cleared`/`claim` scoping and anti-probing budgets, `end` direct reply and auto-accept ordering, `ack`, `cancel`, `DELIVERY_TIMEOUT`).
 - [sec7_provider_live_test.go](sec7_provider_live_test.go): Live Broker tests for §7 (`begin` conflicts and uncaptured flow, `start_session`/`start_result` and Broker-triggered sessions, `resolve_end` unissued and stale rules, Provider session ownership isolation, `role: "processor"` hello/feature filtering/capture-only rejection, single and chained post-processing pipelines, bypass rules, uncaptured post-processing, fail-safe fallback vs semantic abort and disconnects).
 - [sec9_policy_security_live_test.go](sec9_policy_security_live_test.go): Live Broker tests for §1.2, §8, and §9 (policy `not_authorized`, feature denial, omitting `target`, direct `policy` end rejection, `limit_exceeded` on sessions and `hello`).
@@ -87,13 +88,16 @@ Each hook runs via `sh -c "<cmd>"` with environment variables describing the req
 
 | `DDP_POLICY_ACTION` | Variables | Meaning |
 |---|---|---|
-| `reset` | *(none)* | Restore default test policy (called automatically in `t.Cleanup`) |
+| `reset` | *(none)* | Restore default test policy, default `["online", "offline"]` security levels, and clear all security rules (called automatically in `t.Cleanup`) |
 | `deny_op` | `DDP_POLICY_OP`, `DDP_POLICY_PID` | Reject `start`, `begin`, `query_active`, or `claim` with `not_authorized` |
 | `deny_feature` | `DDP_POLICY_FEATURE` | Omit the named feature from `HelloReply.features` |
 | `omit_target` | *(none)* | Omit `target` from Provider `start_session` / `target_updated` events |
 | `policy_reject_end` | *(none)* | Reply `{ "accepted": false, "code": "policy" }` directly to Consumer `end` |
 | `set_max_sessions` | `DDP_POLICY_VALUE` | Cap concurrent non-terminal sessions |
 | `set_max_conns` | `DDP_POLICY_VALUE` | Cap concurrent Consumer connections |
+| `set_security_levels` | `DDP_POLICY_VALUE` | Configure comma-separated ordered `security_levels` (e.g. `online,self_hosted,offline,enclave`) |
+| `set_provider_security` | `DDP_POLICY_PROVIDER`, `DDP_POLICY_VALUE` | Classify Providers matching `DDP_POLICY_PROVIDER` to `DDP_POLICY_VALUE` |
+| `set_app_security` | `DDP_POLICY_PID`, `DDP_POLICY_VALUE` | Set Broker-enforced minimum security level for OS PID (empty clears) |
 
 ### Broker hook (`DDP_TEST_BROKER_CMD`)
 
